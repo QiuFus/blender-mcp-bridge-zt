@@ -66,8 +66,11 @@ class BridgeClient:
             if self.connected:
                 return
             try:
+                # limit 必须放大：一帧 JPEG 经 base64 后单行可达数百 KB，
+                # StreamReader 默认 64 KiB 上限会让 readline() 直接抛错，读循环静默死掉。
                 self._reader, self._writer = await asyncio.wait_for(
-                    asyncio.open_connection(self.host, self.port), timeout=self.connect_timeout
+                    asyncio.open_connection(self.host, self.port, limit=16 * 1024 * 1024),
+                    timeout=self.connect_timeout,
                 )
             except (OSError, asyncio.TimeoutError) as exc:
                 raise BridgeUnavailable(
