@@ -1,0 +1,21 @@
+schema_version = "1.0.0"
+
+id = "blender_mcp_bridge"
+version = "0.1.0"
+name = "Blender MCP Bridge"
+tagline = "让外部 AI Agent 实时看到视口，并可控地交接控制权"
+maintainer = "QiuFus"
+type = "add-on"
+
+# 声明 4.2 起可用；实测环境见 README「已验证范围」。
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+tags = ["Development", "3D View"]
+
+[permissions]
+network = "与外部 MCP 服务在本机通信，传输视口帧与场景查询"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", "/tests/", "/.venv/"]

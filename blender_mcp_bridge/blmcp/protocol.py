@@ -1,0 +1,50 @@
+"""桥接协议：一行一条 JSON，请求带 id，响应原样带回 id。"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+PROTOCOL_VERSION = 1
+
+# 单行上限，防呆；一帧 base64 约 100 KB，留足余量。
+MAX_LINE = 8 * 1024 * 1024
+
+OP_HELLO = "hello"
+OP_PING = "ping"
+OP_GET_SCENE_STATE = "get_scene_state"
+OP_LIST_OBJECTS = "list_objects"
+OP_GET_OBJECT = "get_object"
+OP_SNAPSHOT = "snapshot"
+OP_GET_PAUSE_STATE = "get_pause_state"
+OP_SUBSCRIBE = "subscribe"
+OP_UNSUBSCRIBE = "unsubscribe"
+
+
+class BridgeError(Exception):
+    """带错误码的异常，最终原样回给调用方。"""
+
+    def __init__(self, code: str, message: str, **extra: Any) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.extra = extra
+
+    def to_payload(self) -> dict:
+        payload = {"code": self.code, "message": self.message}
+        payload.update(self.extra)
+        return payload
+
+
+def loads(line: bytes) -> dict:
+    try:
+        data = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise BridgeError("BAD_REQUEST", f"不是合法的 JSON 行：{exc}") from exc
+    if not isinstance(data, dict):
+        raise BridgeError("BAD_REQUEST", "消息必须是 JSON 对象")
+    return data
+
+
+def dumps(payload: dict) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

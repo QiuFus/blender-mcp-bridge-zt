@@ -1,0 +1,231 @@
+"""最小宿主：本地 HTTP + SSE，把视口帧推给浏览器页面。
+
+只用标准库，跑在独立线程里；帧从 MCP Server 的 asyncio 循环过来，
+通过线程安全的队列分发给每个 SSE 连接。
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOST_DIR = Path(__file__).with_name("host")
+
+
+class HostWeb:
+    def __init__(self, port: int = 8766) -> None:
+        self.port = port
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._clients: list[queue.Queue] = []
+        self._lock = threading.Lock()
+        self._loop = None
+        self._wanted_stream = False
+        self.last_frame: dict | None = None
+        self.last_frame_at: float = 0.0
+        self.frames_published = 0
+        self.inbox: deque[dict] = deque(maxlen=100)
+        self.on_stream_wanted = None  # 由 server 注入：回调 (bool) -> None
+
+    # ---- 生命周期 -------------------------------------------------------
+    def start(self, loop) -> None:
+        self._loop = loop
+        handler = _build_handler(self)
+        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), handler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, name="blmcp-host", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+            self._thread = None
+
+    @property
+    def running(self) -> bool:
+        return self._server is not None
+
+    @property
+    def clients(self) -> int:
+        with self._lock:
+            return len(self._clients)
+
+    # ---- 帧分发 ---------------------------------------------------------
+    def attach(self) -> queue.Queue:
+        client_queue: queue.Queue = queue.Queue(maxsize=2)
+        with self._lock:
+            self._clients.append(client_queue)
+            first = len(self._clients) == 1
+        if first:
+            self._notify(True)
+        return client_queue
+
+    def detach(self, client_queue: queue.Queue) -> None:
+        with self._lock:
+            if client_queue in self._clients:
+                self._clients.remove(client_queue)
+            empty = not self._clients
+        if empty:
+            self._notify(False)
+
+    def publish_frame(self, message: dict) -> None:
+        self.last_frame = message.get("data") or self.last_frame
+        self.last_frame_at = time.time()
+        self.frames_published += 1
+        payload = {
+            "type": "frame",
+            "seq": message.get("seq"),
+            "pause": message.get("pause") or {},
+            "frame": message.get("data") or {},
+        }
+        self._broadcast(payload)
+
+    def publish_state(self, payload: dict) -> None:
+        self._broadcast({"type": "state", **payload})
+
+    def _broadcast(self, payload: dict) -> None:
+        with self._lock:
+            targets = list(self._clients)
+        for client_queue in targets:
+            try:
+                client_queue.put_nowait(payload)
+            except queue.Full:
+                pass  # 页面跟不上就丢帧，预览不该反压 Blender
+
+    def _notify(self, wanted: bool) -> None:
+        if self._loop is None or self.on_stream_wanted is None:
+            return
+        try:
+            import asyncio
+
+            asyncio.run_coroutine_threadsafe(self.on_stream_wanted(wanted), self._loop)
+        except (RuntimeError, AttributeError):
+            pass
+
+    # ---- 人工补充指令 ---------------------------------------------------
+    def push_instruction(self, text: str) -> dict:
+        item = {"text": text, "at": time.time(), "source": "host"}
+        self.inbox.append(item)
+        self._broadcast({"type": "say", "text": text, "at": item["at"]})
+        return item
+
+    def drain_inbox(self) -> list[dict]:
+        items = list(self.inbox)
+        self.inbox.clear()
+        return items
+
+
+def _build_handler(app: HostWeb):
+    index_path = HOST_DIR / "index.html"
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):  # 静音默认访问日志
+            pass
+
+        def _send_json(self, payload: dict, status: int = 200) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler 约定
+            path = self.path.split("?")[0]
+            if path in ("/", "/index.html"):
+                try:
+                    body = index_path.read_bytes()
+                except OSError:
+                    self._send_json({"error": "index.html 缺失"}, status=500)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/state":
+                self._send_json(
+                    {
+                        "frames_published": app.frames_published,
+                        "clients": app.clients,
+                        "last_frame_at": app.last_frame_at,
+                        "running": app.running,
+                        "port": app.port,
+                    }
+                )
+                return
+            if path == "/events":
+                self._serve_events()
+                return
+            self._send_json({"error": "not found"}, status=404)
+
+        def do_POST(self):  # noqa: N802
+            path = self.path.split("?")[0]
+            if path != "/say":
+                self._send_json({"error": "not found"}, status=404)
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, ValueError):
+                self._send_json({"error": "body 必须是 JSON"}, status=400)
+                return
+            text = str(payload.get("text") or "").strip()
+            if not text:
+                self._send_json({"error": "text 为空"}, status=400)
+                return
+            app.push_instruction(text)
+            self._send_json({"ok": True})
+
+        def _serve_events(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            client_queue = app.attach()
+            try:
+                while True:
+                    try:
+                        payload = client_queue.get(timeout=10)
+                    except queue.Empty:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        continue
+                    if payload.get("type") == "frame":
+                        frame = payload.get("frame") or {}
+                        slim = {
+                            "type": "frame",
+                            "seq": payload.get("seq"),
+                            "pause": payload.get("pause"),
+                            "format": frame.get("format"),
+                            "width": frame.get("width"),
+                            "height": frame.get("height"),
+                            "capture_ms": frame.get("capture_ms"),
+                            "bytes": frame.get("bytes"),
+                            "image": frame.get("image"),
+                        }
+                        payload = slim
+                    self.wfile.write(b"data: " + json.dumps(payload).encode("utf-8") + b"\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                app.detach(client_queue)
+
+    return Handler

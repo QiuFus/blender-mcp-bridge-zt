@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 构建与打包
+build/
+dist/
+*.zip
+
+# Blender 产物
+*.blend1
+*.blend2
+*.blend@
+
+# 本地临时
+.tmp/
+tmp/
+*.log
+tests/_*
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
