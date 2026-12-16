@@ -2,17 +2,27 @@
 .SYNOPSIS
     Blender MCP Bridge 无人值守自检。
 .DESCRIPTION
-    依次检查：文件齐备 → manifest → 代码可编译 → Blender 后台协议冒烟 → MCP 工具冒烟。
+    依次检查：文件齐备 → 定位 Blender → manifest → 代码可编译 → Blender 后台协议冒烟 → MCP 工具冒烟。
     加 -Gui 额外跑一次 GUI 抓帧验证（会短暂弹出 Blender 窗口）。
     全部通过返回 0，任一失败返回 1。
+
+    Blender 按下面的顺序自动探测，任一条命中就用：
+      1. -Blender 参数
+      2. 环境变量 BLENDER_EXE
+      3. PATH 里的 blender
+      4. 本仓库及其上 5 层父目录下的 Tools\Blender-*\blender.exe（便携安装惯例）
+      5. Windows 常规安装位置 C:\Program Files\Blender Foundation\Blender*\blender.exe
+      6. macOS / Linux 常见路径（/Applications/Blender.app/...、/usr/bin/blender 等）
 .EXAMPLE
     .\check.ps1
 .EXAMPLE
-    .\check.ps1 -Gui -Blender "C:\Tools\Blender-5.3.1\blender.exe"
+    .\check.ps1 -Gui
+.EXAMPLE
+    .\check.ps1 -Blender "D:\apps\blender-4.2\blender.exe"
 #>
 [CmdletBinding()]
 param(
-    [string]$Blender = $env:BLENDER_EXE,
+    [string]$Blender = '',
     [string]$Python = '',
     [switch]$Gui
 )
@@ -23,7 +33,6 @@ $ExtDir = Join-Path $Root 'blender_mcp_bridge'
 $McpRoot = Join-Path $Root 'mcp_server'
 $Tests = Join-Path $Root 'tests'
 $VenvPython = Join-Path $McpRoot '.venv\Scripts\python.exe'
-if (-not $Python) { $Python = $VenvPython }
 
 $failures = @()
 
@@ -36,6 +45,76 @@ function Write-Fail([string]$msg) {
 function Write-Skip([string]$msg) { Write-Host "  [skip] $msg" -ForegroundColor Yellow }
 function Show-Tail([string]$text, [int]$lines = 12) {
     ($text -split "`r?`n" | Select-Object -Last $lines) | ForEach-Object { Write-Host "         $_" -ForegroundColor DarkGray }
+}
+
+function Find-NewestMatch([string[]]$patterns) {
+    foreach ($pattern in $patterns) {
+        $hits = @(Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer } |
+            Sort-Object Name -Descending)
+        if ($hits.Count -gt 0) { return $hits[0].FullName }
+    }
+    return $null
+}
+
+function Resolve-Blender([string]$explicit) {
+    if ($explicit) {
+        if (Test-Path -LiteralPath $explicit) {
+            return @{ Path = (Resolve-Path -LiteralPath $explicit).Path; Source = '-Blender 参数' }
+        }
+        return @{ Error = "指定的 Blender 路径不存在：$explicit" }
+    }
+    if ($env:BLENDER_EXE) {
+        if (Test-Path -LiteralPath $env:BLENDER_EXE) {
+            return @{ Path = (Resolve-Path -LiteralPath $env:BLENDER_EXE).Path; Source = '环境变量 BLENDER_EXE' }
+        }
+        return @{ Error = "环境变量 BLENDER_EXE 指向的文件不存在：$env:BLENDER_EXE" }
+    }
+    $cmd = Get-Command blender -ErrorAction SilentlyContinue
+    if ($cmd) { return @{ Path = $cmd.Source; Source = 'PATH' } }
+
+    # 便携安装惯例：从仓库目录往上找 Tools\Blender-*\blender.exe
+    $dir = Get-Item -LiteralPath $Root
+    for ($depth = 0; $depth -lt 5 -and $null -ne $dir; $depth++) {
+        $found = Find-NewestMatch @(
+            (Join-Path $dir.FullName 'Tools\Blender-*\blender.exe'),
+            (Join-Path $dir.FullName 'blender\blender.exe')
+        )
+        if ($found) {
+            return @{ Path = $found; Source = "仓库上 $depth 层的 Tools\ 目录" }
+        }
+        $dir = $dir.Parent
+    }
+
+    $found = Find-NewestMatch @(
+        'C:\Program Files\Blender Foundation\Blender*\blender.exe',
+        'C:\Program Files (x86)\Blender Foundation\Blender*\blender.exe',
+        '/Applications/Blender.app/Contents/MacOS/Blender',
+        '/Applications/Blender*/Blender.app/Contents/MacOS/Blender',
+        '/usr/bin/blender',
+        '/usr/local/bin/blender',
+        '/snap/bin/blender',
+        '/opt/blender/blender'
+    )
+    if ($found) { return @{ Path = $found; Source = '系统常规安装位置' } }
+    return @{ Error = '没找到 blender.exe' }
+}
+
+function Resolve-Python([string]$explicit) {
+    if ($explicit) {
+        if (Test-Path -LiteralPath $explicit) {
+            return @{ Path = (Resolve-Path -LiteralPath $explicit).Path; Source = '-Python 参数' }
+        }
+        return @{ Error = "指定的 Python 路径不存在：$explicit" }
+    }
+    if (Test-Path -LiteralPath $VenvPython) {
+        return @{ Path = $VenvPython; Source = 'mcp_server\.venv' }
+    }
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd) { return @{ Path = $cmd.Source; Source = 'PATH（没找到 .venv，用系统 Python）' } }
+    $cmd = Get-Command py -ErrorAction SilentlyContinue
+    if ($cmd) { return @{ Path = $cmd.Source; Source = 'py 启动器' } }
+    return @{ Error = '没找到 Python：装一个 3.10+，或在 mcp_server 下建 .venv' }
 }
 
 # ---------------------------------------------------------------------------
@@ -55,15 +134,18 @@ else { Write-Fail "缺少文件：$($missing -join ', ')" }
 
 # ---------------------------------------------------------------------------
 Write-Step '2/6 定位 Blender'
-if (-not $Blender) {
-    $cmd = Get-Command blender -ErrorAction SilentlyContinue
-    if ($cmd) { $Blender = $cmd.Source }
-}
-if (-not $Blender -or -not (Test-Path -LiteralPath $Blender)) {
-    Write-Fail '没找到 blender.exe：用 -Blender 指定，或设置环境变量 BLENDER_EXE'
+$resolved = Resolve-Blender $Blender
+if ($resolved.Error) {
+    $Blender = ''  # 清空，后面的步骤统一跳过，避免拿无效路径去调用
+    Write-Fail $resolved.Error
+    Write-Host '         已尝试：-Blender 参数 / BLENDER_EXE / PATH / 仓库上 5 层 Tools\Blender-*\' -ForegroundColor DarkGray
+    Write-Host '         / C:\Program Files\Blender Foundation\Blender* / macOS 与 Linux 常见路径' -ForegroundColor DarkGray
+    Write-Host '         可用 -Blender "<你的 blender.exe 完整路径>" 指定' -ForegroundColor DarkGray
 } else {
+    $Blender = $resolved.Path
     $version = (& $Blender --version 2>&1 | Select-Object -First 1)
-    Write-Pass "$Blender（$version）"
+    if (-not $version) { $version = '（--version 无输出）' }
+    Write-Pass "$Blender（$version，来源：$($resolved.Source)）"
 }
 
 # ---------------------------------------------------------------------------
@@ -78,12 +160,15 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
 
 # ---------------------------------------------------------------------------
 Write-Step '4/6 代码可编译'
-if (Test-Path -LiteralPath $Python) {
-    $output = (& $Python -m compileall -q $ExtDir (Join-Path $McpRoot 'blender_mcp_bridge_mcp') 2>&1 | Out-String)
-    if ($LASTEXITCODE -eq 0) { Write-Pass "插件与 MCP Server 编译通过（$Python）" }
-    else { Write-Fail '编译失败'; Show-Tail $output }
+$resolvedPy = Resolve-Python $Python
+$Py = ''
+if ($resolvedPy.Error) {
+    Write-Fail $resolvedPy.Error
 } else {
-    Write-Fail "找不到 Python：$Python（先在 mcp_server 下建 venv）"
+    $Py = $resolvedPy.Path
+    $output = (& $Py -m compileall -q $ExtDir (Join-Path $McpRoot 'blender_mcp_bridge_mcp') 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0) { Write-Pass "插件与 MCP Server 编译通过（$Py，来源：$($resolvedPy.Source)）" }
+    else { Write-Fail '编译失败'; Show-Tail $output }
 }
 
 # ---------------------------------------------------------------------------
@@ -104,15 +189,21 @@ if ($Blender) {
 
 # ---------------------------------------------------------------------------
 Write-Step '6/6 MCP 工具冒烟（对着假桥接，不需要 Blender）'
-if (Test-Path -LiteralPath $Python) {
-    $smoke = Join-Path $Tests 'mcp_smoke.py'
-    $output = (& $Python $smoke 2>&1 | Out-String)
-    if ($output -match 'MCP OK') {
-        $passed = ([regex]::Matches($output, '\[ok\]')).Count
-        Write-Pass "MCP 工具通过（$passed 项）"
+if ($Py) {
+    $probe = (& $Py -c "import mcp" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Fail "当前 Python 里没有 mcp 包（$Py）"
+        Write-Host '         修法：cd mcp_server; python -m venv .venv; .\.venv\Scripts\python.exe -m pip install -e .' -ForegroundColor DarkGray
     } else {
-        Write-Fail 'MCP 冒烟失败'
-        Show-Tail $output 25
+        $smoke = Join-Path $Tests 'mcp_smoke.py'
+        $output = (& $Py $smoke 2>&1 | Out-String)
+        if ($output -match 'MCP OK') {
+            $passed = ([regex]::Matches($output, '\[ok\]')).Count
+            Write-Pass "MCP 工具通过（$passed 项）"
+        } else {
+            Write-Fail 'MCP 冒烟失败'
+            Show-Tail $output 25
+        }
     }
 } else {
     Write-Skip '跳过：没有可用的 Python'

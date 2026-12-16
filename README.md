@@ -104,14 +104,25 @@ python -m venv .venv
 ## 自检
 
 ```powershell
-# 需要先建好 mcp_server\.venv
 .\check.ps1                       # 只跑后台测试（不弹窗）
 .\check.ps1 -Gui                  # 额外跑 GUI 抓帧验证，会短暂打开一个 Blender 窗口
-.\check.ps1 -Blender "C:\path\to\blender.exe"
+.\check.ps1 -Blender "C:\path\to\blender.exe"   # 自动探测不到时才需要
 ```
 
 `check.ps1` 依次校验：manifest、代码可编译、Blender 后台协议冒烟、MCP 工具冒烟（对着假桥接跑，
 不需要 Blender），全部通过才返回 0。
+
+**Blender 自动探测**（任一条命中就用，不需要配 PATH、不需要装进 Program Files）：
+
+1. `-Blender` 参数
+2. 环境变量 `BLENDER_EXE`
+3. PATH 里的 `blender`
+4. 本仓库及其上 5 层父目录下的 `Tools\Blender-*\blender.exe`（便携安装惯例，多个版本取最新的）
+5. Windows 常规位置 `C:\Program Files\Blender Foundation\Blender*\blender.exe`
+6. macOS / Linux 常见路径（`/Applications/Blender.app/...`、`/usr/bin/blender`、`/snap/bin/blender` 等）
+
+**Python 自动探测**：`-Python` 参数 → `mcp_server\.venv` → PATH 里的 `python` → `py` 启动器。
+前两步用于跑 MCP 冒烟；如果选中的解释器里没有 `mcp` 包，第 6 步会直接给出建 venv 的命令。
 
 ## 协议（插件 ↔ MCP Server）
 
