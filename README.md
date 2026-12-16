@@ -18,9 +18,15 @@
 
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
-**如何确认版本**：Blender → `编辑 > 偏好设置 > 扩展`，在 **Blender MCP Bridge** 条目上能看到
-版本号；当前为 **0.2.0**。MCP Server 侧可用 `bridge_status` 或
-`python -c "import blender_mcp_bridge_mcp as m; print(m.__version__)"` 对照，两边应一致。
+**如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.2.0**。
+也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
+但那只能代表插件侧。
+
+> **可编辑安装（`pip install -e .`）下，`pip show` 的版本不可信**：它在 `pip install` 那一刻冻结，
+> 之后源码版本变了也不跟着变。`python -c "import blender_mcp_bridge_mcp as m; print(m.__version__)"`
+> 读的是源码文件，只说明文件里写的值，不代表机器上装的那一份。本机实测过三者不一致：
+> 源码 `0.2.0` / `pip show` `0.1.0` / Blender 里装的 `0.1.0`。
 
 > 重装**同一个版本号**在 Blender 里不可靠（可能看似成功但文件没换）。升级时先
 > `extension remove blender_mcp_bridge` 再装新包；版本号变了就不用管这条。
@@ -151,6 +157,9 @@ python -m venv .venv
 写操作，26 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，不需要 Blender，16 项断言）、
 大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio 行上限把读循环打死）。
 全部通过才返回 0。
+
+> **`check.ps1` 全绿 ≠ 机器上装的是新版。** 自检断言的是仓库里五处版本号互相一致、代码跑得通；
+> 它没有活着的 Blender，查不到已安装的那份扩展副本。装完新版请按上面的「如何确认版本」再看一眼两端。
 
 脚本本身兼容 Windows PowerShell 5.1 与 PowerShell 7，文件存为 UTF-8 带 BOM；调用 Blender /
 Python 时统一走临时文件收口，不受子进程 stderr 影响。
