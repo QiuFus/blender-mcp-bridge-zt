@@ -261,7 +261,7 @@ if ($Py) {
 
 # ---------------------------------------------------------------------------
 if ($Gui) {
-    Write-Step '附加：GUI 抓帧验证（会弹出 Blender 窗口）'
+    Write-Step '附加 1/2：GUI 抓帧验证（会弹出 Blender 窗口）'
     if ($Blender) {
         $resultPath = Join-Path $Tests '_gui_result.json'
         if (Test-Path -LiteralPath $resultPath) { Remove-Item -LiteralPath $resultPath -Force }
@@ -273,6 +273,24 @@ if ($Gui) {
             Write-Pass '视口抓帧与推流正常'
         } else {
             Write-Fail 'GUI 验证没有产出结果'
+            Show-Tail $output 20
+        }
+    } else {
+        Write-Skip '跳过：没有可用的 Blender'
+    }
+
+    Write-Step '附加 2/2：GUI 写链路（Blender 自己的 timers，不手动 pump）'
+    if ($Blender) {
+        $writeResult = Join-Path $Tests '_gui_write_result.json'
+        if (Test-Path -LiteralPath $writeResult) { Remove-Item -LiteralPath $writeResult -Force }
+        $output = Invoke-Capture $Blender @('--factory-startup', '--python', (Join-Path $Tests 'gui_write.py'))
+        if ((Test-Path -LiteralPath $writeResult) -and -not ((Get-Content -LiteralPath $writeResult -Raw) -match '"failures": \[\s*\]')) {
+            Write-Fail 'GUI 写链路失败'
+            Show-Tail (Get-Content -LiteralPath $writeResult -Raw) 25
+        } elseif ($output -match 'GUI WRITE OK') {
+            Write-Pass '暂停交接与结构化写在真实事件循环下正常'
+        } else {
+            Write-Fail 'GUI 写链路没有产出结果'
             Show-Tail $output 20
         }
     } else {

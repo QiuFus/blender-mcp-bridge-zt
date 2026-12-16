@@ -131,9 +131,13 @@ python -m venv .venv
 
 ```powershell
 .\check.ps1                       # 只跑后台测试（不弹窗）
-.\check.ps1 -Gui                  # 额外跑 GUI 抓帧验证，会短暂打开一个 Blender 窗口
+.\check.ps1 -Gui                  # 额外跑两条 GUI 用例，会短暂打开 Blender 窗口
 .\check.ps1 -Blender "C:\path\to\blender.exe"   # 自动探测不到时才需要
 ```
+
+`-Gui` 的两条：抓帧推流一条，写链路一条。后者**不手动推主线程队列**，让 Blender 自己的
+`bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟是手动 pump 的，
+覆盖不到 timers 这一层）。
 
 `check.ps1` 依次校验 8 步：manifest、代码可编译、Blender 后台协议冒烟（只读链路 + 暂停状态机 +
 写操作，26 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，不需要 Blender，16 项断言）、

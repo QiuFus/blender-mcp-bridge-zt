@@ -98,6 +98,20 @@
 `StreamReader` 做灵敏度对照（必须抛 `ValueError`），确保这条用例真能抓到行上限的问题。
 它不是可有可无的：GUI 用例走裸 socket，永远碰不到 `BridgeClient` 的读循环。
 
+## 测试分层（哪一层抓什么）
+
+| 用例 | 跑法 | 抓什么 |
+| --- | --- | --- |
+| `smoke_bridge.py` | `blender -b` | 协议与写操作逻辑，主线程靠手动 `pump()` 喂 |
+| `mcp_smoke.py` / `mcp_pause_smoke.py` | 纯 Python + 假桥接 | MCP 工具、门控相位，不需要 Blender |
+| `client_frame_test.py` | 纯 Python + 假桥接 | `BridgeClient` 收大帧，压 asyncio 行上限 |
+| `gui_capture.py` | `blender`（GUI） | 视口抓帧、推流间隔 |
+| `gui_write.py` | `blender`（GUI） | **真实 `bpy.app.timers` + 真实 undo** 下的写链路 |
+
+`-b` 与 GUI 不是二选一：`-b` 里 timers 不跑、undo 不稳，所以「暂停交接 + 写」必须再有一条
+GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write.py` 故意不 pump，脚本立刻返回，
+把控制权交还给 Blender 事件循环。
+
 ## 场景指纹的能力边界
 
 `blmcp/fingerprint.py` 只回答"这次调用改没改场景"，不保证全覆盖：
