@@ -115,7 +115,7 @@ async def run_client() -> None:
             check("get_viewport_snapshot", "image" in kinds, f"content={kinds}")
 
             pause = await session.call_tool("get_pause_state", {})
-            check("get_pause_state", '"phase": "IDLE"' in text_of(pause), text_of(pause)[:100])
+            check("get_pause_state", '"phase": "RUNNING"' in text_of(pause), text_of(pause)[:100])
 
             instructions = await session.call_tool("get_human_instructions", {})
             check("get_human_instructions", '"count": 0' in text_of(instructions), text_of(instructions)[:80])

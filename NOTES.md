@@ -73,9 +73,36 @@
 - **调用原生程序一律走 `Invoke-Capture`**（内部 `*> $tmpfile`）。直接
   `(& $exe ... 2>&1 | Out-String)` 在 5.1 下会被子进程的 stderr 打断。
 
+## 暂停与写操作（阶段 2 踩的）
+
+- **`bpy.ops.ed.undo()` 在 `-b` 下的可用性不可靠**：`undo.poll()` 恒为 False，直接调用
+  有时抛 `Operator bpy.ops.ed.undo.poll() failed, context is incorrect`，有时却能成功；
+  `undo_push()` 本身不报错。实测在「先 undo_push、再改属性、再 undo」的序列里能回滚成功，
+  但**不能把它当成保证**。所以 `execute_code` 的回滚走「尽力 undo + 场景指纹验收」：
+  指纹回到调用前才报 `rolled_back: true`。
+- **undo 之后 `matrix_world` 可能是陈旧的**（即使调用过 `view_layer.update()`），拿它算指纹会
+  把「已回滚」误判成「场景变了」。指纹只读 `location / rotation_euler / scale`。
+- **写操作不能设超时**。超时放弃 + 服务端仍在执行 = 「以为没做，其实做了」。现在写调用一直等到
+  结果；连接断了就用 `get_pause_state` 的 `last_write` 查真相。
+- **`request_pause` 必须绕开主线程队列**，否则用户点了暂停还要排在正在跑的写操作后面，
+  相位迟迟进不了 `PAUSE_REQUESTED`。它和 `get_pause_state` 都在桥接服务线程里直接回答。
+- **`resume` 不进协议**。只要协议里有这个 op，Agent 就能自己解除暂停，那「人在环上」就是假的。
+  它只作为插件内部函数存在，由侧边栏按钮调用。
+- 相位是推出来的，不是存出来的：`pause_requested=True` 且 `inflight>0` → `PAUSE_REQUESTED`；
+  `inflight==0` → `PAUSED`。这样两个状态天然可区分，不用额外维护状态机。
+
 ## 大帧回归
 
 `tests/client_frame_test.py` 用 `fake_bridge.py --frame-bytes 200000` 造出约 200 KB 的帧，
 经由 `BridgeClient` 收帧，断言 base64 长度 > 64 KiB，并额外用 `limit=65536` 的裸
 `StreamReader` 做灵敏度对照（必须抛 `ValueError`），确保这条用例真能抓到行上限的问题。
 它不是可有可无的：GUI 用例走裸 socket，永远碰不到 `BridgeClient` 的读循环。
+
+## 场景指纹的能力边界
+
+`blmcp/fingerprint.py` 只回答"这次调用改没改场景"，不保证全覆盖：
+
+- 覆盖：对象增删、`location/rotation_euler/scale`、网格顶点数、修改器数量。
+- 覆盖不到：材质与节点、动画曲线、形态键、修改器内部参数、点/边/面坐标的具体数值。
+- 超过 500 个对象只算前 500 个，结果里 `truncated=true`，此时 `changed=false` 不能当作"没改"。
+- 想覆盖更多就得读几何数据，那会拖慢主线程——宁可说清边界，不假装全能。

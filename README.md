@@ -80,17 +80,43 @@ python -m venv .venv
 
 启动后浏览器打开 `http://127.0.0.1:8766/` 就能看实时视口。不想起宿主页面加 `--no-web`。
 
-## 可用工具（阶段 1）
+`execute_blender_code`（执行任意 Python）默认关闭，要显式加 `--allow-execute-code` 才可用。
+
+## 可用工具
 
 | 工具 | 作用 | 性质 |
 | --- | --- | --- |
-| `bridge_status` | 连接状态、端口、插件版本、暂停相位 | 只读 |
+| `bridge_status` | 连接状态、端口、插件版本、暂停相位、任意代码开关 | 只读 |
 | `scene_sync` | 读取场景完整状态（恢复后必须先调） | 只读 |
 | `list_objects` | 列对象，可按类型过滤 | 只读 |
 | `get_object` | 单个对象的变换、材质、修改器、网格统计 | 只读 |
 | `get_viewport_snapshot` | 按需抓一张高分辨率视口快照（JPEG） | 只读 |
-| `get_pause_state` | 查询暂停相位 | 只读 |
+| `get_pause_state` | 查询暂停相位、在飞的写操作数、最近一次写的结果 | 只读 |
 | `get_human_instructions` | 取走宿主页面输入的补充指令 | 只读 |
+| `set_object_transform` | 改一个对象的 location / rotation_euler / scale | 写（结构化，原子） |
+| `execute_blender_code` | 执行任意 Python，**默认关闭** | 写（高风险） |
+
+## 暂停与原子性
+
+暂停由人在 Blender 侧边栏点按钮发起，Agent 侧**没有任何协议能恢复**。
+
+| 相位 | 含义 | 写操作 | 读操作 |
+| --- | --- | --- | --- |
+| `RUNNING` | 正常运行 | 允许 | 允许 |
+| `PAUSE_REQUESTED` | 已请求暂停，但还有写操作在跑 | 拒绝 `AI_PAUSED` | 允许 |
+| `PAUSED` | 已停下，干净停点，可注入补充指令 | 拒绝 `AI_PAUSED` | 允许 |
+
+- **粒度 = 一次 MCP 调用**：已经被服务端接受的写调用一定跑完，之后再来的写调用一律拒绝。
+  中途掐断才会留下半截场景，所以宁可让手上这次做完。
+- **写调用不设超时**：一旦客户端超时放弃而服务端还在跑，就会得到"以为没做、其实做了"的假象。
+  连接意外断开时，用 `get_pause_state` 里的 `last_write` 查上一次写到底成没成。
+- `set_object_transform` 的原子性靠"先全量校验、再逐项落地、失败按旧值还原"，不依赖 undo。
+- `execute_blender_code` 没法通用回滚：抛异常时尽力 undo 一步，**再用场景指纹验收**，
+  指纹回到调用前才算 `rolled_back: true`；否则如实返回 `atomic: false` 并给出 `scene.changed`。
+- 每次写的结果里都带 `applied` / `rolled_back` / `atomic` / `scene.changed`，
+  用来回答"被打断时场景改了没有"。
+- 恢复（`PAUSED → RUNNING`）之后，下一个写调用会先被 `NEED_SCENE_SYNC` 拦住，
+  必须先调一次 `scene_sync` 重新读场景。
 
 ## 实时预览怎么工作
 
@@ -109,9 +135,10 @@ python -m venv .venv
 .\check.ps1 -Blender "C:\path\to\blender.exe"   # 自动探测不到时才需要
 ```
 
-`check.ps1` 依次校验：manifest、代码可编译、Blender 后台协议冒烟、MCP 工具冒烟（对着假桥接跑，
-不需要 Blender）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio 行上限把读循环
-打死），全部通过才返回 0。
+`check.ps1` 依次校验 8 步：manifest、代码可编译、Blender 后台协议冒烟（只读链路 + 暂停状态机 +
+写操作，26 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，不需要 Blender，16 项断言）、
+大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio 行上限把读循环打死）。
+全部通过才返回 0。
 
 脚本本身兼容 Windows PowerShell 5.1 与 PowerShell 7，文件存为 UTF-8 带 BOM；调用 Blender /
 Python 时统一走临时文件收口，不受子进程 stderr 影响。
@@ -140,12 +167,20 @@ TCP，一行一条 JSON：
 
 服务端主动推的帧是 `{"event": "frame", "seq": 12, "data": {...}, "pause": {...}}`。
 错误码目前有 `BAD_REQUEST` / `UNKNOWN_OP` / `NOT_FOUND` / `NO_VIEWPORT` / `CAPTURE_FAILED` /
-`TIMEOUT` / `TOO_LARGE` / `INTERNAL`。
+`TIMEOUT` / `TOO_LARGE` / `INTERNAL`，阶段 2 增加 `AI_PAUSED` / `NEED_SCENE_SYNC` /
+`EXECUTE_CODE_DISABLED` / `WRITE_FAILED` / `EXECUTE_FAILED`。
+
+写操作只有 `set_object_transform` 与 `execute_code` 两个，且：
+
+- 暂停期间直接拒（`AI_PAUSED`），**不排队等着恢复**；
+- 不设请求超时，服务端不会中途放弃；
+- `request_pause` 与 `get_pause_state` 由桥接服务线程直接回答，不排在写操作后面；
+- **没有** `resume` 这个 op —— 恢复只能由人在 Blender 侧边栏点按钮。
 
 ## 路线图
 
-- 阶段 2：暂停状态机（`RUNNING → PAUSE_REQUESTED → PAUSED`）、写操作门控 `AI_PAUSED`、
-  `execute_blender_code`
+- ~~阶段 2：暂停状态机（`RUNNING → PAUSE_REQUESTED → PAUSED`）、写操作门控 `AI_PAUSED`、
+  `execute_blender_code`~~ 已完成
 - 阶段 3：人工修改同步 `get_human_changes`、恢复后强制 `scene_sync`
 - 阶段 4：视口内状态条（IDLE / RUNNING / PAUSED）与一键暂停
 

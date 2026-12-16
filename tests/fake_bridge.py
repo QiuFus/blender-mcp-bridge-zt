@@ -44,15 +44,79 @@ def scene_state() -> dict:
 
 def pause_state() -> dict:
     return {
-        "status": "IDLE",
-        "pause_requested": False,
-        "paused": False,
+        "phase": PAUSE["phase"],
+        "status": PAUSE["phase"],
+        "pause_requested": PAUSE["phase"] in ("PAUSE_REQUESTED", "PAUSED"),
+        "paused": PAUSE["phase"] == "PAUSED",
+        "pause_requested_at": None,
         "paused_at": None,
         "resumed_at": None,
+        "inflight": PAUSE["inflight"],
+        "inflight_ops": [],
+        "writes_applied": PAUSE["writes_applied"],
+        "writes_rejected": PAUSE["writes_rejected"],
+        "last_write": PAUSE["last_write"],
         "last_agent_object": None,
         "clients": 1,
         "frames_sent": 0,
     }
+
+
+# 测试用可控相位：mcp 冒烟通过 _test_set_phase 直接摆位
+PAUSE = {
+    "phase": "RUNNING",
+    "inflight": 0,
+    "writes_applied": 0,
+    "writes_rejected": 0,
+    "last_write": None,
+}
+
+
+def write_result(params: dict) -> dict:
+    if PAUSE["phase"] in ("PAUSE_REQUESTED", "PAUSED"):
+        PAUSE["writes_rejected"] += 1
+        return {"ok": False, "error": {"code": "AI_PAUSED",
+                                       "message": "用户已请求暂停：暂停期间不接受写操作"}}
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "set_object_transform", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "object": params.get("name"),
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        "before": {"location": [0, 0, 0]},
+        "after": {"location": params.get("location") or [0, 0, 0]},
+        "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+    }}
+
+
+def code_result(params: dict) -> dict:
+    code = params.get("code") or ""
+    if PAUSE["phase"] in ("PAUSE_REQUESTED", "PAUSED"):
+        PAUSE["writes_rejected"] += 1
+        return {"ok": False, "error": {"code": "AI_PAUSED",
+                                       "message": "用户已请求暂停：暂停期间不接受写操作"}}
+    if "raise" in code:
+        PAUSE["last_write"] = {"op": "execute_code", "ok": False, "applied": False}
+        return {"ok": False, "error": {
+            "code": "EXECUTE_FAILED",
+            "message": "RuntimeError: fake",
+            "applied": False,
+            "rolled_back": False,
+            "atomic": False,
+            "undo_attempted": True,
+            "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+        }}
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "execute_code", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        "result": "2",
+        "output": "hi\n",
+        "scene": {"changed": False, "before": "aaa", "after": "aaa"},
+    }}
 
 
 OBJECTS = [
@@ -114,6 +178,18 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 asyncio.create_task(push_frames(writer))
             elif op == "unsubscribe":
                 payload = {"id": request_id, "ok": True, "result": {"subscribed": False}}
+            elif op == "request_pause":
+                PAUSE["phase"] = "PAUSE_REQUESTED" if PAUSE["inflight"] else "PAUSED"
+                payload = {"id": request_id, "ok": True, "result": pause_state()}
+            elif op == "_test_set_phase":
+                # 测试专用：直接摆相位（inflight 用来制造 PAUSE_REQUESTED / PAUSED 的区别）
+                PAUSE["phase"] = str(params.get("phase") or "RUNNING")
+                PAUSE["inflight"] = int(params.get("inflight") or 0)
+                payload = {"id": request_id, "ok": True, "result": pause_state()}
+            elif op == "set_object_transform":
+                payload = {"id": request_id, **write_result(params)}
+            elif op == "execute_code":
+                payload = {"id": request_id, **code_result(params)}
             elif op == "get_scene_state":
                 payload = {"id": request_id, "ok": True, "result": scene_state()}
             elif op == "get_pause_state":

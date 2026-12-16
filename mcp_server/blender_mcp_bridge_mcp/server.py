@@ -17,7 +17,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from .client import BridgeCallError, BridgeClient, BridgeUnavailable
 from .host_web import HostWeb
-from .state_machine import PauseGate
+from .state_machine import PauseGate, ToolGateError
 
 
 @dataclass
@@ -30,6 +30,8 @@ class Config:
     width: int = 640
     height: int = 480
     request_timeout: float = 30.0
+    # 任意代码执行和「改个物体位置」不是一个风险级，单独一个开关，默认关。
+    allow_execute_code: bool = False
 
 
 CONFIG = Config()
@@ -53,6 +55,44 @@ async def _call(op: str, params: dict | None = None, timeout: float | None = Non
         raise ToolError(f"BRIDGE_UNAVAILABLE: {exc}") from exc
 
 
+async def _call_detailed(op: str, params: dict | None = None):
+    """写操作用：把 Blender 端带回的附加字段（applied/rolled_back/scene）一并交出去。
+
+    普通 `_call` 只保留 code/message，而「这次调用到底改了场景没有」恰恰在附加字段里。
+    """
+    try:
+        # 写操作不设超时：客户端先放弃、服务端后执行，是「以为没做其实做了」的根源
+        return await BRIDGE.request(op, params or {}, timeout=0)
+    except BridgeCallError as exc:
+        detail = {"code": exc.code, "message": exc.message}
+        detail.update(
+            {key: value for key, value in exc.payload.items() if key not in ("code", "message")}
+        )
+        raise ToolError(f"{exc.code}: {json.dumps(detail, ensure_ascii=False)}") from exc
+    except BridgeUnavailable as exc:
+        raise ToolError(
+            f"BRIDGE_UNAVAILABLE: {exc}（写调用可能已经执行过，恢复后先看 get_pause_state 里的 last_write）"
+        ) from exc
+
+
+async def _refresh_gate() -> dict:
+    """写操作前主动向 Blender 刷新一次相位，不依赖本地缓存。"""
+    addon = await _call("get_pause_state", timeout=5)
+    GATE.observe(addon or {})
+    return addon or {}
+
+
+async def _before_write(tool: str) -> None:
+    addon = await _refresh_gate()
+    try:
+        GATE.before_write()
+    except ToolGateError as exc:
+        raise ToolError(
+            f"{exc.code}: {exc.message}（当前相位 {GATE.phase.value}，"
+            f"暂停里还有 {addon.get('inflight', 0)} 个写操作在跑）"
+        ) from exc
+
+
 @mcp.tool()
 async def bridge_status() -> str:
     """查询 Blender 桥接连接状态：是否连上、端口、插件版本、暂停相位、宿主页面端口。"""
@@ -70,6 +110,7 @@ async def bridge_status() -> str:
         "server": BRIDGE.server_info,
         "frames_received": BRIDGE.frame_count,
         "gate": GATE.describe(),
+        "allow_execute_code": CONFIG.allow_execute_code,
         "host_page": f"http://127.0.0.1:{HOST_WEB.port}/" if HOST_WEB.running else None,
         "host_clients": HOST_WEB.clients,
         "addon": addon_payload,
@@ -123,6 +164,51 @@ async def get_human_instructions() -> str:
     return _dumps({"count": len(items), "items": items})
 
 
+@mcp.tool()
+async def set_object_transform(
+    name: str,
+    location: list[float] | None = None,
+    rotation_euler: list[float] | None = None,
+    scale: list[float] | None = None,
+) -> str:
+    """改一个对象的变换（结构化写）。
+
+    原子性：先把三个参数全部校验完再落地，失败按旧值整体还原，不会留半截。
+    返回里 applied / rolled_back / atomic / scene.changed 说明这次调用到底改了没有。
+    暂停期间会被拒绝（AI_PAUSED）。
+    """
+    await _before_write("set_object_transform")
+    params: dict = {"name": name}
+    if location is not None:
+        params["location"] = list(location)
+    if rotation_euler is not None:
+        params["rotation_euler"] = list(rotation_euler)
+    if scale is not None:
+        params["scale"] = list(scale)
+    result = await _call_detailed("set_object_transform", params)
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def execute_blender_code(code: str) -> str:
+    """在 Blender 里执行任意 Python（高风险，服务器默认关闭，需要 --allow-execute-code）。
+
+    与结构化写分开开关：改个物体位置和执行任意代码不是一个风险级。
+    抛异常时会尽力 undo 一步并用场景指纹验收，返回里的 rolled_back / atomic / scene.changed
+    说明回滚是否真的成立——后台模式（blender -b）下不保证能回滚。
+    """
+    if not CONFIG.allow_execute_code:
+        raise ToolError(
+            "EXECUTE_CODE_DISABLED: 服务器启动时没有 --allow-execute-code，任意代码执行是关闭的。"
+            "结构化写（如 set_object_transform）不受此开关影响。"
+        )
+    await _before_write("execute_blender_code")
+    result = await _call_detailed("execute_code", {"code": code})
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
 async def _on_stream_wanted(wanted: bool) -> None:
     """宿主页面有人打开就开始推流，没人就停，省掉空转的视口渲染。"""
     try:
@@ -144,6 +230,17 @@ def _parse_args(argv: list[str] | None = None) -> Config:
     parser.add_argument("--fps", type=float, default=5.0)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
+    parser.add_argument(
+        "--allow-execute-code",
+        action="store_true",
+        help="允许 execute_blender_code 执行任意 Python（默认关闭，风险自担）",
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=30.0,
+        help="只读调用的超时秒数；写操作不受此限制",
+    )
     args = parser.parse_args(argv)
     return Config(
         host=args.host,
@@ -153,6 +250,8 @@ def _parse_args(argv: list[str] | None = None) -> Config:
         fps=args.fps,
         width=args.width,
         height=args.height,
+        request_timeout=args.request_timeout,
+        allow_execute_code=bool(args.allow_execute_code),
     )
 
 
@@ -172,6 +271,7 @@ async def _run() -> None:
     log(
         f"[blender-mcp-bridge] bridge={BRIDGE.address} web="
         f"{'http://127.0.0.1:%d/' % CONFIG.web_port if HOST_WEB.running else 'off'}"
+        f" execute_code={'on' if CONFIG.allow_execute_code else 'off'}"
     )
     try:
         await mcp.run_stdio_async()

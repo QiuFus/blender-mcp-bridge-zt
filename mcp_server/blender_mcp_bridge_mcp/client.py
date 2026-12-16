@@ -154,6 +154,7 @@ class BridgeClient:
 
     # ---- 请求 -----------------------------------------------------------
     async def request(self, op: str, params: dict | None = None, timeout: float | None = None) -> Any:
+        """timeout 传 0（或负数）表示一直等到有结果，用于不可放弃的写操作。"""
         if not self.connected:
             await self.connect()
         assert self._writer is not None
@@ -171,11 +172,14 @@ class BridgeClient:
             self._pending.pop(request_id, None)
             self.connected = False
             raise BridgeUnavailable(f"写入失败：{exc}") from exc
+        effective = self.request_timeout if timeout is None else float(timeout)
+        if effective <= 0:
+            return await future
         try:
-            return await asyncio.wait_for(future, timeout=timeout or self.request_timeout)
+            return await asyncio.wait_for(future, timeout=effective)
         except asyncio.TimeoutError as exc:
             self._pending.pop(request_id, None)
-            raise BridgeUnavailable(f"{op} 超时（{timeout or self.request_timeout} 秒）") from exc
+            raise BridgeUnavailable(f"{op} 超时（{effective} 秒）") from exc
 
     # ---- 订阅 -----------------------------------------------------------
     def set_frame_callback(self, callback: FrameCallback | None) -> None:

@@ -136,7 +136,7 @@ function Resolve-Python([string]$explicit) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '1/7 文件齐备'
+Write-Step '1/8 文件齐备'
 $required = @(
     'blender_mcp_bridge\blender_manifest.toml',
     'blender_mcp_bridge\__init__.py',
@@ -151,7 +151,7 @@ if ($missing.Count -eq 0) { Write-Pass "核心文件齐全（$($required.Count) 
 else { Write-Fail "缺少文件：$($missing -join ', ')" }
 
 # ---------------------------------------------------------------------------
-Write-Step '2/7 定位 Blender'
+Write-Step '2/8 定位 Blender'
 $resolved = Resolve-Blender $Blender
 if ($resolved.Error) {
     $Blender = ''  # 清空，后面的步骤统一跳过，避免拿无效路径去调用
@@ -167,7 +167,7 @@ if ($resolved.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '3/7 扩展 manifest 校验'
+Write-Step '3/8 扩展 manifest 校验'
 if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
     $output = Invoke-Capture $Blender @('--command', 'extension', 'validate', $ExtDir)
     if ($output -match 'Success parsing TOML') { Write-Pass 'manifest 合法' }
@@ -177,7 +177,7 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '4/7 代码可编译'
+Write-Step '4/8 代码可编译'
 $resolvedPy = Resolve-Python $Python
 $Py = ''
 if ($resolvedPy.Error) {
@@ -190,7 +190,7 @@ if ($resolvedPy.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '5/7 Blender 后台协议冒烟'
+Write-Step '5/8 Blender 后台协议冒烟'
 if ($Blender) {
     $smoke = Join-Path $Tests 'smoke_bridge.py'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $smoke)
@@ -206,7 +206,7 @@ if ($Blender) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '6/7 MCP 工具冒烟（对着假桥接，不需要 Blender）'
+Write-Step '6/8 MCP 工具冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $probe = Invoke-Capture $Py @('-c', 'import mcp')
     if ($LASTEXITCODE -ne 0) {
@@ -228,7 +228,23 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '7/7 大帧回归（BridgeClient 真实路径）'
+Write-Step '7/8 暂停门控冒烟（对着假桥接，不需要 Blender）'
+if ($Py) {
+    $pauseSmoke = Join-Path $Tests 'mcp_pause_smoke.py'
+    $output = Invoke-Capture $Py @($pauseSmoke)
+    if ($output -match 'PAUSE OK') {
+        $passed = ([regex]::Matches($output, '\[ok\]')).Count
+        Write-Pass "暂停状态机与写门控通过（$passed 项）"
+    } else {
+        Write-Fail '暂停门控冒烟失败'
+        Show-Tail $output 25
+    }
+} else {
+    Write-Skip '跳过：没有可用的 Python'
+}
+
+# ---------------------------------------------------------------------------
+Write-Step '8/8 大帧回归（BridgeClient 真实路径）'
 if ($Py) {
     $frameTest = Join-Path $Tests 'client_frame_test.py'
     $output = Invoke-Capture $Py @($frameTest)
