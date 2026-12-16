@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import base64
 import json
+import sys
 from dataclasses import dataclass
 
 from mcp.server.mcpserver import Image, MCPServer
@@ -155,6 +156,11 @@ def _parse_args(argv: list[str] | None = None) -> Config:
     )
 
 
+def log(message: str) -> None:
+    """只能在 stderr 上说话：stdout 是 JSON-RPC 独占的，混一行进去客户端就解析失败。"""
+    print(message, file=sys.stderr, flush=True)
+
+
 async def _run() -> None:
     loop = asyncio.get_running_loop()
     if CONFIG.enable_web:
@@ -162,11 +168,10 @@ async def _run() -> None:
         try:
             HOST_WEB.start(loop)
         except OSError as exc:
-            print(f"[blender-mcp-bridge] 宿主页面端口 {CONFIG.web_port} 起不来：{exc}", flush=True)
-    print(
+            log(f"[blender-mcp-bridge] 宿主页面端口 {CONFIG.web_port} 起不来：{exc}")
+    log(
         f"[blender-mcp-bridge] bridge={BRIDGE.address} web="
-        f"{'http://127.0.0.1:%d/' % CONFIG.web_port if HOST_WEB.running else 'off'}",
-        flush=True,
+        f"{'http://127.0.0.1:%d/' % CONFIG.web_port if HOST_WEB.running else 'off'}"
     )
     try:
         await mcp.run_stdio_async()

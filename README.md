@@ -110,7 +110,11 @@ python -m venv .venv
 ```
 
 `check.ps1` 依次校验：manifest、代码可编译、Blender 后台协议冒烟、MCP 工具冒烟（对着假桥接跑，
-不需要 Blender），全部通过才返回 0。
+不需要 Blender）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio 行上限把读循环
+打死），全部通过才返回 0。
+
+脚本本身兼容 Windows PowerShell 5.1 与 PowerShell 7，文件存为 UTF-8 带 BOM；调用 Blender /
+Python 时统一走临时文件收口，不受子进程 stderr 影响。
 
 **Blender 自动探测**（任一条命中就用，不需要配 PATH、不需要装进 Program Files）：
 

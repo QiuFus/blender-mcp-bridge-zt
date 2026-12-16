@@ -62,6 +62,9 @@ OBJECTS = [
      "hide_viewport": False, "hide_render": False, "visible": True},
 ]
 
+# --frame-bytes 设成大于 0 时，把帧填充到这个体量，用来压 StreamReader 的行上限。
+FRAME_PAYLOAD = TINY_JPEG
+
 
 def snapshot(params: dict) -> dict:
     width = int(params.get("width") or 640)
@@ -70,10 +73,10 @@ def snapshot(params: dict) -> dict:
         "format": "jpeg",
         "width": width,
         "height": height,
-        "bytes": len(TINY_JPEG),
+        "bytes": len(FRAME_PAYLOAD),
         "capture_ms": 12.5,
         "captured_at": time.time(),
-        "image": base64.b64encode(TINY_JPEG).decode("ascii"),
+        "image": base64.b64encode(FRAME_PAYLOAD).decode("ascii"),
     }
 
 
@@ -158,5 +161,13 @@ async def main(port: int) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8799)
+    parser.add_argument(
+        "--frame-bytes",
+        type=int,
+        default=0,
+        help="把每帧填充到约这么多字节（>0 时用于压测行上限）",
+    )
     args = parser.parse_args()
+    if args.frame_bytes > len(TINY_JPEG):
+        FRAME_PAYLOAD = TINY_JPEG + b"\x00" * (args.frame_bytes - len(TINY_JPEG))
     asyncio.run(main(args.port))

@@ -54,4 +54,28 @@
 
 - 8765：插件侧桥接（只绑 127.0.0.1）
 - 8766：宿主页面（只绑 127.0.0.1）
-- 自检占用 8791 / 8792 / 8799，正常使用不会冲突
+- 自检占用 8791 / 8792 / 8799 / 8801，正常使用不会冲突
+
+## stdio 传输的红线
+
+- **stdout 是 JSON-RPC 独占的**。MCP Server 里任何 `print()` 默认都走 stdout，混一行进去
+  客户端的 `jsonrpc_message_adapter.validate_json` 就会失败，报
+  `Failed to parse JSONRPC message from server`。日志一律 `print(..., file=sys.stderr)`（见
+  `server.py` 的 `log()`）。
+- 这个错在 PowerShell 7 下只是 stderr 里一条警告，脚本照常过；在 **Windows PowerShell 5.1** 下
+  会被 `$ErrorActionPreference = 'Stop'` 升级成 `NativeCommandError` 终止整步 —— 也就是
+  “7 过了 5.1 挂”，排查时先看是不是这个。
+
+## check.ps1 的两条硬约束
+
+- **必须存成 UTF-8 带 BOM**。5.1 对无 BOM 文件按 ANSI(GBK) 读，中文注释会把引号吃掉，直接
+  `The string is missing the terminator`。改完脚本请确认前三字节是 `EF BB BF`。
+- **调用原生程序一律走 `Invoke-Capture`**（内部 `*> $tmpfile`）。直接
+  `(& $exe ... 2>&1 | Out-String)` 在 5.1 下会被子进程的 stderr 打断。
+
+## 大帧回归
+
+`tests/client_frame_test.py` 用 `fake_bridge.py --frame-bytes 200000` 造出约 200 KB 的帧，
+经由 `BridgeClient` 收帧，断言 base64 长度 > 64 KiB，并额外用 `limit=65536` 的裸
+`StreamReader` 做灵敏度对照（必须抛 `ValueError`），确保这条用例真能抓到行上限的问题。
+它不是可有可无的：GUI 用例走裸 socket，永远碰不到 `BridgeClient` 的读循环。

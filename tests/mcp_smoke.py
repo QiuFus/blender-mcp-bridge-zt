@@ -53,7 +53,10 @@ def start_fake_bridge() -> subprocess.Popen:
         if "READY" in line:
             return process
         if process.poll() is not None:
-            raise RuntimeError(f"假桥接启动失败：{line}")
+            rest = (line or "") + (process.stdout.read() or "")
+            raise RuntimeError(
+                f"假桥接启动失败（退出码 {process.returncode}，端口 {BRIDGE_PORT}）：{rest.strip()[:400]}"
+            )
     raise RuntimeError("假桥接 15 秒内没有就绪")
 
 

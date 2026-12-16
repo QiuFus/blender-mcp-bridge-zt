@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Blender MCP Bridge 无人值守自检。
 .DESCRIPTION
@@ -45,6 +45,24 @@ function Write-Fail([string]$msg) {
 function Write-Skip([string]$msg) { Write-Host "  [skip] $msg" -ForegroundColor Yellow }
 function Show-Tail([string]$text, [int]$lines = 12) {
     ($text -split "`r?`n" | Select-Object -Last $lines) | ForEach-Object { Write-Host "         $_" -ForegroundColor DarkGray }
+}
+
+# Windows PowerShell 5.1 在 $ErrorActionPreference='Stop' 下，原生程序往 stderr 写一行
+# 就会被当成终止错误抛出来（NativeCommandError），把整步结果吞掉。全部改走临时文件收口，
+# 7 和 5.1 行为一致。
+function Invoke-Capture([string]$Exe, [string[]]$Arguments) {
+    $tmp = [System.IO.Path]::GetTempFileName()
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $Exe @Arguments *> $tmp
+        $text = Get-Content -LiteralPath $tmp -Raw
+        if ($null -eq $text) { return '' }
+        return $text
+    } finally {
+        $ErrorActionPreference = $previous
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Find-NewestMatch([string[]]$patterns) {
@@ -118,7 +136,7 @@ function Resolve-Python([string]$explicit) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '1/6 文件齐备'
+Write-Step '1/7 文件齐备'
 $required = @(
     'blender_mcp_bridge\blender_manifest.toml',
     'blender_mcp_bridge\__init__.py',
@@ -133,7 +151,7 @@ if ($missing.Count -eq 0) { Write-Pass "核心文件齐全（$($required.Count) 
 else { Write-Fail "缺少文件：$($missing -join ', ')" }
 
 # ---------------------------------------------------------------------------
-Write-Step '2/6 定位 Blender'
+Write-Step '2/7 定位 Blender'
 $resolved = Resolve-Blender $Blender
 if ($resolved.Error) {
     $Blender = ''  # 清空，后面的步骤统一跳过，避免拿无效路径去调用
@@ -143,15 +161,15 @@ if ($resolved.Error) {
     Write-Host '         可用 -Blender "<你的 blender.exe 完整路径>" 指定' -ForegroundColor DarkGray
 } else {
     $Blender = $resolved.Path
-    $version = (& $Blender --version 2>&1 | Select-Object -First 1)
+    $version = ((Invoke-Capture $Blender @('--version')) -split "`r?`n" | Select-Object -First 1)
     if (-not $version) { $version = '（--version 无输出）' }
     Write-Pass "$Blender（$version，来源：$($resolved.Source)）"
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '3/6 扩展 manifest 校验'
+Write-Step '3/7 扩展 manifest 校验'
 if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
-    $output = (& $Blender --command extension validate $ExtDir 2>&1 | Out-String)
+    $output = Invoke-Capture $Blender @('--command', 'extension', 'validate', $ExtDir)
     if ($output -match 'Success parsing TOML') { Write-Pass 'manifest 合法' }
     else { Write-Fail 'manifest 校验失败'; Show-Tail $output }
 } else {
@@ -159,23 +177,23 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '4/6 代码可编译'
+Write-Step '4/7 代码可编译'
 $resolvedPy = Resolve-Python $Python
 $Py = ''
 if ($resolvedPy.Error) {
     Write-Fail $resolvedPy.Error
 } else {
     $Py = $resolvedPy.Path
-    $output = (& $Py -m compileall -q $ExtDir (Join-Path $McpRoot 'blender_mcp_bridge_mcp') 2>&1 | Out-String)
+    $output = Invoke-Capture $Py @('-m', 'compileall', '-q', $ExtDir, (Join-Path $McpRoot 'blender_mcp_bridge_mcp'))
     if ($LASTEXITCODE -eq 0) { Write-Pass "插件与 MCP Server 编译通过（$Py，来源：$($resolvedPy.Source)）" }
     else { Write-Fail '编译失败'; Show-Tail $output }
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '5/6 Blender 后台协议冒烟'
+Write-Step '5/7 Blender 后台协议冒烟'
 if ($Blender) {
     $smoke = Join-Path $Tests 'smoke_bridge.py'
-    $output = (& $Blender -b --factory-startup --python-exit-code 1 --python $smoke 2>&1 | Out-String)
+    $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $smoke)
     if ($output -match 'SMOKE OK') {
         $passed = ([regex]::Matches($output, '"ok": true')).Count
         Write-Pass "只读链路通过（$passed 项断言）"
@@ -188,15 +206,15 @@ if ($Blender) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '6/6 MCP 工具冒烟（对着假桥接，不需要 Blender）'
+Write-Step '6/7 MCP 工具冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
-    $probe = (& $Py -c "import mcp" 2>&1 | Out-String)
+    $probe = Invoke-Capture $Py @('-c', 'import mcp')
     if ($LASTEXITCODE -ne 0) {
         Write-Fail "当前 Python 里没有 mcp 包（$Py）"
         Write-Host '         修法：cd mcp_server; python -m venv .venv; .\.venv\Scripts\python.exe -m pip install -e .' -ForegroundColor DarkGray
     } else {
         $smoke = Join-Path $Tests 'mcp_smoke.py'
-        $output = (& $Py $smoke 2>&1 | Out-String)
+        $output = Invoke-Capture $Py @($smoke)
         if ($output -match 'MCP OK') {
             $passed = ([regex]::Matches($output, '\[ok\]')).Count
             Write-Pass "MCP 工具通过（$passed 项）"
@@ -210,12 +228,28 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
+Write-Step '7/7 大帧回归（BridgeClient 真实路径）'
+if ($Py) {
+    $frameTest = Join-Path $Tests 'client_frame_test.py'
+    $output = Invoke-Capture $Py @($frameTest)
+    if ($output -match 'FRAME OK') {
+        $passed = ([regex]::Matches($output, '\[ok\]')).Count
+        Write-Pass "BridgeClient 收到 >64 KiB 帧（$passed 项）"
+    } else {
+        Write-Fail '大帧回归失败（读循环可能被行上限打死）'
+        Show-Tail $output 20
+    }
+} else {
+    Write-Skip '跳过：没有可用的 Python'
+}
+
+# ---------------------------------------------------------------------------
 if ($Gui) {
     Write-Step '附加：GUI 抓帧验证（会弹出 Blender 窗口）'
     if ($Blender) {
         $resultPath = Join-Path $Tests '_gui_result.json'
         if (Test-Path -LiteralPath $resultPath) { Remove-Item -LiteralPath $resultPath -Force }
-        $output = (& $Blender --factory-startup --python (Join-Path $Tests 'gui_capture.py') 2>&1 | Out-String)
+        $output = Invoke-Capture $Blender @('--factory-startup', '--python', (Join-Path $Tests 'gui_capture.py'))
         if ((Test-Path -LiteralPath $resultPath) -and -not ((Get-Content -LiteralPath $resultPath -Raw) -match '"failures": \[\s*\]')) {
             Write-Fail 'GUI 抓帧失败'
             Show-Tail (Get-Content -LiteralPath $resultPath -Raw) 20
