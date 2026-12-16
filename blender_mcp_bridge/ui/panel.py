@@ -30,6 +30,28 @@ class BLMCP_OT_Stop(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BLMCP_OT_RequestPause(bpy.types.Operator):
+    bl_idname = "blmcp.request_pause"
+    bl_label = "请求暂停"
+    bl_description = "让 Agent 停下：正在跑的那次调用会跑完，之后不再接受新的写操作"
+
+    def execute(self, context):
+        snapshot = state.request_pause()
+        self.report({"INFO"}, f"已请求暂停（{snapshot['phase']}）")
+        return {"FINISHED"}
+
+
+class BLMCP_OT_Resume(bpy.types.Operator):
+    bl_idname = "blmcp.resume"
+    bl_label = "恢复"
+    bl_description = "解除暂停。只有人能点这个按钮，Agent 侧没有任何协议能恢复"
+
+    def execute(self, context):
+        snapshot = state.resume()
+        self.report({"INFO"}, f"已恢复（{snapshot['phase']}）")
+        return {"FINISHED"}
+
+
 class BLMCP_PT_Panel(bpy.types.Panel):
     bl_label = "MCP Bridge"
     bl_idname = "BLMCP_PT_panel"
@@ -58,12 +80,38 @@ class BLMCP_PT_Panel(bpy.types.Panel):
             box.operator("blmcp.start", icon="PLAY")
 
         layout.separator()
+        handles = layout.box()
+        handles.label(text="暂停交接", icon="HAND")
+        if pause["phase"] == state.PHASE_PAUSED:
+            handles.label(text="已暂停：Agent 的写操作会被拒绝", icon="PAUSE")
+        elif pause["phase"] == state.PHASE_PAUSE_REQUESTED:
+            handles.label(
+                text=f"等手上的写操作跑完（{pause['inflight']} 个）", icon="SORTTIME"
+            )
+        else:
+            handles.label(text="Agent 可写", icon="CHECKMARK")
+        if pause["pause_requested"]:
+            handles.operator("blmcp.resume", icon="PLAY")
+        else:
+            handles.operator("blmcp.request_pause", icon="PAUSE")
+        if pause["last_write"]:
+            last = pause["last_write"]
+            verdict = "已应用" if last.get("ok") else f"未应用（{last.get('code') or '失败'}）"
+            handles.label(text=f"最近写：{last.get('op')} / {verdict}")
+
+        layout.separator()
         col = layout.column(align=True)
         col.label(text=f"最后被改对象：{pause['last_agent_object'] or '—'}")
         col.label(text="宿主页面默认端口 8766，由 MCP Server 提供")
 
 
-CLASSES = (BLMCP_OT_Start, BLMCP_OT_Stop, BLMCP_PT_Panel)
+CLASSES = (
+    BLMCP_OT_Start,
+    BLMCP_OT_Stop,
+    BLMCP_OT_RequestPause,
+    BLMCP_OT_Resume,
+    BLMCP_PT_Panel,
+)
 
 
 def register() -> None:

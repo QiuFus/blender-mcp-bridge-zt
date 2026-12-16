@@ -1,7 +1,6 @@
 """Blender MCP Bridge：让外部 AI Agent 实时看到视口，并可控地交接控制权。
 
-当前阶段只读：场景查询、视口抓帧、低帧率推流。
-暂停状态机与写操作门控在后续阶段接入。
+阶段 2：暂停状态机、写操作门控、结构化写与 execute_code。
 """
 
 from __future__ import annotations
@@ -61,6 +60,16 @@ def pump() -> int:
     return runtime.pump()
 
 
+def request_pause() -> dict:
+    """等价于侧边栏「请求暂停」按钮。"""
+    return state.request_pause()
+
+
+def resume() -> dict:
+    """等价于侧边栏「恢复」按钮。协议里没有这个操作，Agent 调不到。"""
+    return state.resume()
+
+
 __all__ = [
     "ADDON_VERSION",
     "register",
@@ -69,5 +78,7 @@ __all__ = [
     "stop_server",
     "server_status",
     "pump",
+    "request_pause",
+    "resume",
     "state",
 ]

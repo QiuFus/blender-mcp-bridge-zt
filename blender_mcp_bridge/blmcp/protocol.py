@@ -17,8 +17,20 @@ OP_LIST_OBJECTS = "list_objects"
 OP_GET_OBJECT = "get_object"
 OP_SNAPSHOT = "snapshot"
 OP_GET_PAUSE_STATE = "get_pause_state"
+OP_REQUEST_PAUSE = "request_pause"
+OP_SET_OBJECT_TRANSFORM = "set_object_transform"
+OP_EXECUTE_CODE = "execute_code"
 OP_SUBSCRIBE = "subscribe"
 OP_UNSUBSCRIBE = "unsubscribe"
+
+# 会改场景的操作。暂停期间一律拒绝，且不设超时（不允许「客户端先放弃、服务端后执行」）。
+WRITE_OPS = frozenset({OP_SET_OBJECT_TRANSFORM, OP_EXECUTE_CODE})
+
+# 只碰插件自己的状态、不需要进主线程队列的操作（暂停请求要能立刻生效，
+# 不能跟正在跑的写操作排在同一个队列后面）。
+SERVER_THREAD_OPS = frozenset({OP_REQUEST_PAUSE, OP_GET_PAUSE_STATE})
+
+# 恢复（resume）刻意不在协议里：只有 Blender 侧边栏能解除暂停。
 
 
 class BridgeError(Exception):

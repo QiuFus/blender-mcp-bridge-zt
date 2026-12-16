@@ -6,12 +6,14 @@ OPS 里的函数签名统一为 fn(params: dict) -> Any，异常用 BridgeError 
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import time
 from typing import Any, Callable
 
 import bpy
 
-from . import capture, protocol, state
+from . import capture, fingerprint, protocol, state
 
 ADDON_VERSION = "0.1.0"
 
@@ -156,9 +158,193 @@ def op_snapshot(params: dict) -> dict:
 
 
 def op_get_pause_state(params: dict) -> dict:
+    """只读状态；正常情况下由桥接服务线程直接回答，这里保留给内部调用。"""
     payload = state.snapshot()
-    payload["blender_version"] = bpy.app.version_string
+    payload["addon_version"] = ADDON_VERSION
     return payload
+
+
+# ---- 写操作 -------------------------------------------------------------
+TRANSFORM_KEYS = ("location", "rotation_euler", "scale")
+MAX_CODE_BYTES = 200_000
+MAX_OUTPUT_CHARS = 8_000
+
+
+def _read_triplet(params: dict, key: str) -> tuple[float, float, float] | None:
+    if key not in params or params[key] is None:
+        return None
+    raw = params[key]
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        raise protocol.BridgeError("BAD_REQUEST", f"{key} 必须是 3 个数字")
+    try:
+        return (float(raw[0]), float(raw[1]), float(raw[2]))
+    except (TypeError, ValueError) as exc:
+        raise protocol.BridgeError("BAD_REQUEST", f"{key} 里有非数字：{exc}") from exc
+
+
+def op_set_object_transform(params: dict) -> dict:
+    """结构化写：要么整组变换都改上去，要么一个都没动。
+
+    能保证原子性是因为：先把三类参数全部解析校验完，再逐项赋值；赋值阶段若抛异常，
+    用事先存下的旧值整体还原。整个过程在主线程一口气跑完，中途不可能被暂停打断。
+    """
+    name = params.get("name")
+    if not name:
+        raise protocol.BridgeError("BAD_REQUEST", "set_object_transform 需要 name 参数")
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        raise protocol.BridgeError("NOT_FOUND", f"场景里没有名为 {name} 的对象")
+
+    targets = {}
+    for key in TRANSFORM_KEYS:
+        value = _read_triplet(params, key)
+        if value is not None:
+            targets[key] = value
+    if not targets:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", "至少给 location / rotation_euler / scale 之一"
+        )
+
+    before = {key: tuple(float(v) for v in getattr(obj, key)) for key in targets}
+    before_fp = fingerprint.scene_fingerprint()
+    try:
+        for key, value in targets.items():
+            setattr(obj, key, value)
+        bpy.context.view_layer.update()
+    except Exception as exc:  # noqa: BLE001 - 逐项还原后原样上报
+        restored = True
+        for key, value in before.items():
+            try:
+                setattr(obj, key, value)
+            except Exception:  # noqa: BLE001
+                restored = False
+        try:
+            bpy.context.view_layer.update()
+        except Exception:  # noqa: BLE001
+            restored = False
+        raise protocol.BridgeError(
+            "WRITE_FAILED",
+            f"{type(exc).__name__}: {exc}",
+            applied=False,
+            rolled_back=restored,
+            atomic=restored,
+            scene=fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+        ) from exc
+
+    state.set_last_agent_object(obj.name)
+    after = {key: tuple(float(v) for v in getattr(obj, key)) for key in targets}
+    return {
+        "object": obj.name,
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        "before": {key: list(value) for key, value in before.items()},
+        "after": {key: list(value) for key, value in after.items()},
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
+def _undo_push() -> bool:
+    try:
+        bpy.ops.ed.undo_push(message="blmcp execute_code")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _undo_attempt() -> bool:
+    """尽力撤销一步。
+
+    注意：后台模式（-b）下 `bpy.ops.ed.undo.poll()` 恒为 False，但直接调用有时能成、
+    有时抛 "context is incorrect"，而且成的那次究竟撤的是哪一步无法确认。
+    所以这里只把返回值当参考，真正的结论由指纹验收给出。
+    """
+    try:
+        bpy.ops.ed.undo()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _refresh_view() -> None:
+    try:
+        bpy.context.view_layer.update()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def op_execute_code(params: dict) -> dict:
+    """执行任意 Python。风险等级与结构化写不同，MCP 侧单独开关、默认关。
+
+    原子性说实话：任意代码没法通用地回滚。
+      - 抛异常时尽力 undo 一步，然后**用场景指纹验收**：指纹回到调用前才算真的回滚了。
+      - 回滚不成立就如实返回 rolled_back=False / atomic=False，并给出 scene.changed，
+        让调用方自己判断场景到底动没动。
+    """
+    code = params.get("code")
+    if not isinstance(code, str) or not code.strip():
+        raise protocol.BridgeError("BAD_REQUEST", "execute_code 需要非空的 code 字符串")
+    if len(code.encode("utf-8")) > MAX_CODE_BYTES:
+        raise protocol.BridgeError("TOO_LARGE", f"代码超过 {MAX_CODE_BYTES} 字节")
+
+    before_fp = fingerprint.scene_fingerprint()
+    pushed = _undo_push()
+    buffer = io.StringIO()
+    namespace: dict[str, Any] = {
+        "__name__": "__blmcp_exec__",
+        "bpy": bpy,
+        "context": bpy.context,
+        "result": None,
+    }
+    started = time.perf_counter()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            exec(compile(code, "<blmcp>", "exec"), namespace)  # noqa: S102 - 这是本工具的功能
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        _refresh_view()
+        state.mark_activity()
+        return {
+            "applied": True,
+            "rolled_back": False,
+            "atomic": True,
+            "error": None,
+            "result": _safe_repr(namespace.get("result")),
+            "output": buffer.getvalue()[:MAX_OUTPUT_CHARS],
+            "elapsed_ms": elapsed_ms,
+            "undo_pushed": pushed,
+            "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+        }
+    except BaseException as exc:  # noqa: BLE001 - 包括 SystemExit 之类
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        undo_attempted = _undo_attempt()
+        _refresh_view()
+        after_fp = fingerprint.scene_fingerprint()
+        scene = fingerprint.diff(before_fp, after_fp)
+        # 只有指纹确实回到调用前，才敢说「回滚了」
+        rolled_back = bool(undo_attempted and scene.get("changed") is False)
+        message = f"{type(exc).__name__}: {exc}"
+        raise protocol.BridgeError(
+            "EXECUTE_FAILED",
+            message,
+            applied=False,
+            rolled_back=rolled_back,
+            atomic=rolled_back,
+            undo_attempted=undo_attempted,
+            undo_pushed=pushed,
+            error=message,
+            output=buffer.getvalue()[:MAX_OUTPUT_CHARS],
+            elapsed_ms=elapsed_ms,
+            scene=scene,
+        ) from exc
+
+
+def _safe_repr(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        return repr(value)[:MAX_OUTPUT_CHARS]
+    except Exception:  # noqa: BLE001
+        return "<无法表示>"
 
 
 OPS: dict[str, Callable[[dict], Any]] = {
@@ -169,4 +355,6 @@ OPS: dict[str, Callable[[dict], Any]] = {
     protocol.OP_GET_OBJECT: op_get_object,
     protocol.OP_SNAPSHOT: op_snapshot,
     protocol.OP_GET_PAUSE_STATE: op_get_pause_state,
+    protocol.OP_SET_OBJECT_TRANSFORM: op_set_object_transform,
+    protocol.OP_EXECUTE_CODE: op_execute_code,
 }

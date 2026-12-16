@@ -166,6 +166,16 @@ class BridgeServer:
                     await self._send(writer, {"id": request_id, "ok": True, "result": {"subscribed": False}})
                     continue
 
+                if op in protocol.SERVER_THREAD_OPS:
+                    # 暂停请求与相位查询只碰插件自己的状态，不进主线程队列：
+                    # 否则用户点了暂停，还要排在正在跑的写操作后面才生效。
+                    try:
+                        result = self._server_thread_op(op, params)
+                        await self._send(writer, {"id": request_id, "ok": True, "result": result})
+                    except protocol.BridgeError as exc:
+                        await self._send_error(writer, request_id, exc)
+                    continue
+
                 try:
                     result = await self._dispatch(op, params)
                     await self._send(writer, {"id": request_id, "ok": True, "result": result})
@@ -191,16 +201,61 @@ class BridgeServer:
             except (ConnectionResetError, RuntimeError):
                 pass
 
+    def _server_thread_op(self, op: str, params: dict) -> Any:
+        if op == protocol.OP_REQUEST_PAUSE:
+            return state.request_pause()
+        if op == protocol.OP_GET_PAUSE_STATE:
+            payload = state.snapshot()
+            payload["addon_version"] = self._version
+            return payload
+        raise protocol.BridgeError("UNKNOWN_OP", f"未知操作：{op}")
+
     async def _dispatch(self, op: str, params: dict) -> Any:
         handler = ops.OPS.get(op)
         if handler is None:
             raise protocol.BridgeError("UNKNOWN_OP", f"未知操作：{op}")
-        timeout = float(params.get("timeout") or 30.0)
-        future = self._dispatcher.submit(lambda: handler(params))
+
+        if op not in protocol.WRITE_OPS:
+            timeout = float(params.get("timeout") or 30.0)
+            future = self._dispatcher.submit(lambda: handler(params))
+            try:
+                return await asyncio.wait_for(asyncio.wrap_future(future), timeout=timeout)
+            except asyncio.TimeoutError as exc:
+                raise protocol.BridgeError("TIMEOUT", f"{op} 在 {timeout} 秒内没有完成") from exc
+
+        # 写操作：暂停期间不接新的
+        if state.STATE["pause_requested"]:
+            state.note_rejected(op)
+            raise protocol.BridgeError(
+                "AI_PAUSED",
+                "用户已请求暂停：暂停期间不接受写操作，恢复（需人工在 Blender 里操作）后重试",
+            )
+        state.begin_inflight(op)
+        outcome: dict[str, Any] = {"ok": False, "code": "INTERNAL", "message": "未执行"}
         try:
-            return await asyncio.wait_for(asyncio.wrap_future(future), timeout=timeout)
-        except asyncio.TimeoutError as exc:
-            raise protocol.BridgeError("TIMEOUT", f"{op} 在 {timeout} 秒内没有完成") from exc
+            # 写操作**不设超时**：一旦超时放弃，服务端这边可能还在跑，
+            # 调用方就会拿到「以为没做，其实做了」的假象。宁可一直等到结果。
+            future = self._dispatcher.submit(lambda: self._run_write(handler, op, params))
+            result = await asyncio.wrap_future(future)
+            outcome = {"ok": True, "applied": True}
+            return result
+        except protocol.BridgeError as exc:
+            outcome = {"ok": False, "code": exc.code, "message": exc.message}
+            outcome.update(exc.extra)
+            raise
+        except Exception as exc:  # noqa: BLE001 - 兜底成结构化错误
+            outcome = {"ok": False, "code": "INTERNAL", "message": f"{type(exc).__name__}: {exc}"}
+            raise
+        finally:
+            state.end_inflight(op, outcome)
+
+    def _run_write(self, handler, op: str, params: dict) -> Any:
+        """写操作在主线程执行。
+
+        这里**不再**检查暂停：本次调用已经被服务线程接受了，按约定它必须跑完 ——
+        「已进入的调用跑完再停」比「尽快停」更重要，中途掐掉才会留下半截场景。
+        """
+        return handler(params)
 
     async def _stream_frames(self, writer: asyncio.StreamWriter, params: dict) -> None:
         fps = min(15.0, max(0.2, float(params.get("fps") or 5.0)))
