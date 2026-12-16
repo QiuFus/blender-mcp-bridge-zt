@@ -2,20 +2,28 @@
 
 给外部 AI Agent 用的 Blender 桥接：**边建模边看视口**，并且能随时**暂停交接**。
 
-当前进度：**阶段 1（只读链路）已完成** —— 场景查询、视口抓帧、低帧率实时推流、最小宿主页面。
-暂停状态机与写操作门控（`AI_PAUSED` / `get_human_changes`）在阶段 2、3 实现，接口已预留在
-`mcp_server/blender_mcp_bridge_mcp/state_machine.py`。
+当前进度：**阶段 1 与阶段 2 已完成** —— 场景查询、视口抓帧、低帧率实时推流、最小宿主页面，
+以及暂停交接（`RUNNING → PAUSE_REQUESTED → PAUSED`）、写操作门控 `AI_PAUSED`、
+结构化写 `set_object_transform`、单独的 `execute_blender_code` 开关。
+阶段 3（`get_human_changes`）尚未实现。
 
 ## 已验证范围
 
 | 项 | 状态 |
 | --- | --- |
-| Blender 5.3.1（Windows，图形界面） | **已实测**：抓帧、推流、场景查询、MCP 工具调用全部通过 |
+| Blender 5.3.1（Windows，图形界面） | **已实测**：抓帧、推流、场景查询、暂停交接、写操作全部通过 |
 | Blender 4.2 / 4.5 LTS | 只是 `blender_version_min = 4.2.0` 的声明，**没有实测过** |
 | macOS / Linux | 未测 |
 | Python（MCP Server） | 3.11 实测通过；`pyproject.toml` 要求 >=3.10 |
 
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
+
+**如何确认版本**：Blender → `编辑 > 偏好设置 > 扩展`，在 **Blender MCP Bridge** 条目上能看到
+版本号；当前为 **0.2.0**。MCP Server 侧可用 `bridge_status` 或
+`python -c "import blender_mcp_bridge_mcp as m; print(m.__version__)"` 对照，两边应一致。
+
+> 重装**同一个版本号**在 Blender 里不可靠（可能看似成功但文件没换）。升级时先
+> `extension remove blender_mcp_bridge` 再装新包；版本号变了就不用管这条。
 
 ## 组成
 
@@ -48,7 +56,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-& "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.1.0.zip
+& "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.2.0.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；

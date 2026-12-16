@@ -172,6 +172,29 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
     $output = Invoke-Capture $Blender @('--command', 'extension', 'validate', $ExtDir)
     if ($output -match 'Success parsing TOML') { Write-Pass 'manifest 合法' }
     else { Write-Fail 'manifest 校验失败'; Show-Tail $output }
+
+    # 版本号散在 5 个文件里，最容易被忘掉一个：装上去看着是新的，其实没变。
+    $versions = [ordered]@{}
+    $sources = @(
+        @{ Key = 'manifest'; File = (Join-Path $ExtDir 'blender_manifest.toml'); Pattern = '(?m)^version = "([^"]+)"' },
+        @{ Key = 'addon'; File = (Join-Path $ExtDir 'blmcp\ops.py'); Pattern = 'ADDON_VERSION = "([^"]+)"' },
+        @{ Key = 'pyproject'; File = (Join-Path $McpRoot 'pyproject.toml'); Pattern = '(?m)^version = "([^"]+)"' },
+        @{ Key = 'package'; File = (Join-Path $McpRoot 'blender_mcp_bridge_mcp\__init__.py'); Pattern = '__version__ = "([^"]+)"' },
+        @{ Key = 'mcpserver'; File = (Join-Path $McpRoot 'blender_mcp_bridge_mcp\server.py'); Pattern = 'version="([0-9][^"]*)"' }
+    )
+    foreach ($source in $sources) {
+        if (Test-Path -LiteralPath $source.File) {
+            $text = Get-Content -LiteralPath $source.File -Raw
+            if ($text -match $source.Pattern) { $versions[$source.Key] = $Matches[1] }
+        }
+    }
+    $distinct = @($versions.Values | Sort-Object -Unique)
+    $shown = ($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
+    if ($distinct.Count -eq 1 -and $versions.Count -eq 5) {
+        Write-Pass "版本号一致：$($distinct[0])（$shown）"
+    } else {
+        Write-Fail "版本号不一致：$shown"
+    }
 } else {
     Write-Skip '跳过：没有可用的 Blender'
 }
