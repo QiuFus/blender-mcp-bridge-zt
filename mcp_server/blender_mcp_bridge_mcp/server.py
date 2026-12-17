@@ -103,6 +103,11 @@ async def bridge_status() -> str:
     except ToolError as exc:
         addon_error = str(exc)
 
+    if addon_payload is not None:
+        # 实测踩到：刚起的 server 进程第一次调 bridge_status，这里若不喂 GATE，
+        # 报出去的 gate.phase 就是本进程的初始 IDLE，而 Blender 端其实已是 PAUSED。
+        GATE.observe(addon_payload)
+
     payload = {
         "address": BRIDGE.address,
         "connected": BRIDGE.connected,

@@ -209,16 +209,21 @@ def _build_handler(app: HostWeb):
                         continue
                     if payload.get("type") == "frame":
                         frame = payload.get("frame") or {}
+                        # 结构与 publish_frame 保持一致：帧字段嵌在 "frame" 里。
+                        # 曾经把 image 平铺到顶层，页面读 payload.frame.image 取不到，
+                        # 于是任何浏览器打开宿主页面都永远停在「还没有帧」。
                         slim = {
                             "type": "frame",
                             "seq": payload.get("seq"),
                             "pause": payload.get("pause"),
-                            "format": frame.get("format"),
-                            "width": frame.get("width"),
-                            "height": frame.get("height"),
-                            "capture_ms": frame.get("capture_ms"),
-                            "bytes": frame.get("bytes"),
-                            "image": frame.get("image"),
+                            "frame": {
+                                "format": frame.get("format"),
+                                "width": frame.get("width"),
+                                "height": frame.get("height"),
+                                "capture_ms": frame.get("capture_ms"),
+                                "bytes": frame.get("bytes"),
+                                "image": frame.get("image"),
+                            },
                         }
                         payload = slim
                     self.wfile.write(b"data: " + json.dumps(payload).encode("utf-8") + b"\n\n")
