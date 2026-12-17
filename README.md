@@ -121,8 +121,8 @@ python -m venv .venv
 | `set_material_color` | 建/改材质并设 `diffuse_color`（Solid 模式看的就是它） | 写（结构化，原子） |
 | `add_modifier` | 加修改器：subsurf / mirror / array，可带初始参数 | 写（结构化，原子） |
 | `set_modifier_param` | 改修改器参数，键名用 Blender 原生名 | 写（结构化，原子） |
-| `save_blend` | 另存为 `.blend`，**受白名单约束**，返回绝对路径与大小 | 写盘 |
-| `export_glb` | 导出 `.glb`（只导选中或整个场景），**受白名单约束** | 写盘 |
+| `save_blend` | 另存为 `.blend`，**受白名单约束**，返回绝对路径与大小。存盘**不算场景变化**，`scene.changed` 仍是 `false`，是否落盘看 `path` 与 `bytes` | 写盘 |
+| `export_glb` | 导出 `.glb`（只导选中或整个场景），**受白名单约束**。同上，不产生 `scene.changed` | 写盘 |
 | `execute_blender_code` | 执行任意 Python，**默认关闭** | 写（高风险） |
 | `open_blender` | 没桥接就拉起本机 Blender（自动装扩展、启用、`start_server`）并等 hello；已有就复用。**不会关闭 Blender** | 本地进程 |
 
@@ -171,6 +171,10 @@ python -m venv .venv
 两个工具都会返回 `path`（实际写入的绝对路径）、`bytes`、`size`；写失败会把这次写出的残文件删掉，
 不留半截 `.glb`。它们同样是写操作：暂停期间拒绝（`AI_PAUSED`）、不设超时。
 `export_glb` 的 `selection=True` 只导选中对象；一个都没选会直接报错，不会悄悄导成空文件。
+
+> **白名单是谁在守**：真正生效的是 MCP Server 侧（`CONFIG` 里那份 `--allow-save-root`）。插件端的
+> `blmcp/paths.py` 只按请求里传进来的 `roots` 校验，它拦的是「路径写错」，不是防绕过 —— 任何能直接连
+> 8765 的本地进程都能自带一份 `roots`。这条边界与"要变成硬墙该怎么做"写在 `NOTES.md`。
 
 ## 暂停与原子性
 

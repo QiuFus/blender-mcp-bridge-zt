@@ -178,3 +178,21 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
 - `export_scene.gltf` 失败时会留下一截不完整文件，所以两条写盘 op 都「失败即删残文件」。
 - `blmcp/paths.py` 刻意不 import bpy：这样 `tests/save_export_test.py` 能用 `importlib` 直接载入它
   跑单测，不需要 Blender。
+
+### 这条白名单到哪为止（边界必读）
+
+**插件端不是硬墙，server 端才是。** `validate_output_path(path, roots, suffix)` 的 `roots` 是
+**每次调用由 MCP 客户端传进来**的：server 从 `--allow-save-root` 读出列表，`op_save_blend` /
+`op_export_glb` 原样透传，插件自己不持有、也不检查白名单。
+
+后果：**8765 端口本身不等于「只能往白名单里写」**。任何本地进程只要直接连上 8765、在请求里
+自带一份 `roots`（哪怕是 `C:\`），校验就会按那份 `roots` 放行。当前这是可接受的 —— 真正拦住模型、
+让人配白名单的是 server 侧的 `CONFIG`，而插件端这套校验的作用是「让人传错路径时立刻被拒、
+不产生半截文件」，不是防越权。
+
+要把它变成硬墙，做法是在扩展偏好设置里存一份允许根目录，校验时与传入的 `roots` **取交集**
+（交集为空即拒）。注意兼容性：这样做之后，旧的调用方不配偏好就会全部被拒，所以得同时改
+`bridge_status` 把偏好里的根报出来。**没做，先记着。**
+
+- 顺带一个语义提醒：`save_blend` 成功后返回 `applied: true` 但 `scene.changed: false`，这不是
+  bug —— 存盘不改场景内容，指纹自然认为没变。判断是否真的落盘要看 `path` 与 `bytes`。
