@@ -41,7 +41,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.3.0")
+mcp = MCPServer("blender-mcp-bridge", version="0.3.1")
 
 
 def _dumps(payload) -> str:

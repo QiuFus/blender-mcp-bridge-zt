@@ -23,7 +23,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.3.0**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.3.1**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -66,7 +66,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.3.0.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.3.1.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
