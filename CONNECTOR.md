@@ -24,6 +24,8 @@
   例如 `--allow-save-root C:\Dpan\Qiufus_studio\plugins\out`。不加也能用其它工具，
   但这两个会直接报 `NO_SAVE_ROOT` 告诉你缺什么；白名单外的路径、带 `..` 的路径、
   后缀不对的路径一律拒绝（`PATH_NOT_ALLOWED` / `BAD_REQUEST`）。
+- `--no-human-gate`：**不用加**。默认开着「有待读补充指令时拒绝写操作」，这是给你兜底的那道闸；
+  只有在你明确不想要它时才加这个参数关掉。
 
 > `0.3.1` 起新增了 `open_blender` 工具，**连接器不需要为此加任何参数**：它用的是上面这几个参数
 > 推导出的端口（`--bridge-port`）和本机探测到的 blender.exe。想指定某个 Blender，设环境变量

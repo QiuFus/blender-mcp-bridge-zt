@@ -49,6 +49,15 @@
     background: #1c4d33; color: #d6f5e3; font: inherit; font-weight: 600; cursor: pointer;
   }
   button:disabled { opacity: .5; cursor: default; }
+  .sendrow { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .sendrow .badge {
+    font-size: 12px; font-weight: 600; color: #c9ced6; background: #33383f;
+    border-radius: 999px; padding: 2px 9px; white-space: nowrap;
+  }
+  .sendrow .badge.live { background: #4a3213; color: #f0b45f; }
+  .sendrow button { margin-top: 0; flex: 1; }
+  .hint { margin-top: 8px; font-size: 11px; line-height: 1.6; color: #7d848e; }
+  .taken { font-size: 11px; color: #62d98b; }
 </style>
 </head>
 <body>
@@ -72,8 +81,15 @@
     <h2>补充指令</h2>
     <div class="log" id="log"></div>
     <div class="composer">
-      <textarea id="text" placeholder="Agent 恢复前想补充的要求写这里，例如：立方体改成 2 米高，位置靠左。"></textarea>
-      <button id="send">发送</button>
+      <textarea id="text" placeholder="运行中也能改要求，例如：立方体改成 2 米高，位置靠左。"></textarea>
+      <div class="sendrow">
+        <span class="badge" id="pending">未读 0</span>
+        <button id="send">发送</button>
+      </div>
+      <div class="taken" id="taken"></div>
+      <div class="hint">
+        补充指令在 Agent 下一次工具调用时送达；如果这一轮已经结束，需要在对话框再说一句才会被带走。
+      </div>
     </div>
   </aside>
 </main>
@@ -91,6 +107,39 @@
   const logEl = document.getElementById("log");
   const textEl = document.getElementById("text");
   const sendEl = document.getElementById("send");
+  const pendingEl = document.getElementById("pending");
+  const takenEl = document.getElementById("taken");
+  let pendingCount = null;
+
+  function clockOf(ts) {
+    // 服务端给的是秒级时间戳，本地时区展示
+    if (!ts) return "";
+    return new Date(ts * 1000).toLocaleTimeString();
+  }
+
+  function renderPending() {
+    const n = pendingCount;
+    pendingEl.textContent = n == null ? "未读 —" : "未读 " + n;
+    pendingEl.className = "badge" + (n ? " live" : "");
+  }
+
+  function setPending(value) {
+    if (value == null) return;
+    pendingCount = Math.max(0, value | 0);
+    renderPending();
+  }
+
+  async function refreshState() {
+    try {
+      const response = await fetch("/state", { cache: "no-store" });
+      if (!response.ok) return;
+      const state = await response.json();
+      setPending(state.pending_instructions);
+      if (state.last_taken_at) {
+        takenEl.textContent = "已被 Agent 读取 " + clockOf(state.last_taken_at);
+      }
+    } catch (e) { /* 页面只是观察窗，取不到状态不该报错 */ }
+  }
 
   function log(text) {
     const row = document.createElement("div");
@@ -130,7 +179,15 @@
       let payload;
       try { payload = JSON.parse(event.data); } catch (e) { return; }
       if (payload.type === "frame") showFrame(payload);
-      else if (payload.type === "say") log("已记录补充指令");
+      else if (payload.type === "say") {
+        setPending(payload.pending != null ? payload.pending : (pendingCount ?? 0) + 1);
+        log("已记录补充指令，等 Agent 下一次工具调用送达");
+      }
+      else if (payload.type === "instructions_taken") {
+        setPending(0);
+        takenEl.textContent = "已被 Agent 读取 " + clockOf(payload.at);
+        log("Agent 取走了 " + payload.count + " 条补充指令");
+      }
       else if (payload.type === "state" && payload.error) log("错误：" + payload.error);
     };
   }
@@ -148,6 +205,8 @@
       if (response.ok) {
         log("已发送：" + text.slice(0, 40));
         textEl.value = "";
+        takenEl.textContent = "";
+        refreshState();
       } else {
         log("发送失败");
       }
@@ -157,6 +216,7 @@
   };
 
   connect();
+  refreshState();
 </script>
 </body>
 </html>

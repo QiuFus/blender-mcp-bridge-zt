@@ -39,6 +39,10 @@ class HostWeb:
         self.last_frame_at: float = 0.0
         self.frames_published = 0
         self.inbox: deque[dict] = deque(maxlen=100)
+        # HTTP 线程写、MCP 的 asyncio 线程读，deque 的 append/clear 不是跨线程原子的
+        self._inbox_lock = threading.Lock()
+        # 最近一次「Agent 取走指令」的时间戳：页面靠它显示「已被 Agent 读取 HH:MM:SS」
+        self.last_taken_at: float = 0.0
         self.on_stream_wanted = None  # 由 server 注入：回调 (bool) -> None
         # 端口起不来时（多实例并存最常见）把原因留在对象上，让 bridge_status 能报出来，
         # 而不是只在 stderr 打一行、用户和模型都看不到。
@@ -134,13 +138,32 @@ class HostWeb:
     # ---- 人工补充指令 ---------------------------------------------------
     def push_instruction(self, text: str) -> dict:
         item = {"text": text, "at": time.time(), "source": "host"}
-        self.inbox.append(item)
-        self._broadcast({"type": "say", "text": text, "at": item["at"]})
+        with self._inbox_lock:
+            self.inbox.append(item)
+            count = len(self.inbox)
+        self._broadcast({"type": "say", "text": text, "at": item["at"], "pending": count})
         return item
 
+    @property
+    def pending_count(self) -> int:
+        with self._inbox_lock:
+            return len(self.inbox)
+
+    def peek_inbox(self) -> list[dict]:
+        """只读快照，不取走 —— 写操作硬闸与工具返回的 piggyback 都用它。"""
+        with self._inbox_lock:
+            return list(self.inbox)
+
     def drain_inbox(self) -> list[dict]:
-        items = list(self.inbox)
-        self.inbox.clear()
+        with self._inbox_lock:
+            items = list(self.inbox)
+            self.inbox.clear()
+        if items:
+            self.last_taken_at = time.time()
+            # 页面据此把「未读 N」清零并显示「已被 Agent 读取 HH:MM:SS」
+            self._broadcast(
+                {"type": "instructions_taken", "count": len(items), "at": self.last_taken_at}
+            )
         return items
 
 
@@ -185,6 +208,9 @@ def _build_handler(app: HostWeb):
                         "last_frame_at": app.last_frame_at,
                         "running": app.running,
                         "port": app.port,
+                        # 「送到没送到」在地面上要说得清：页面靠这两个字段显示未读数与读取时间
+                        "pending_instructions": app.pending_count,
+                        "last_taken_at": app.last_taken_at,
                     }
                 )
                 return

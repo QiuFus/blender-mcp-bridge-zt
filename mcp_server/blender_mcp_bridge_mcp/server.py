@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import sys
+import time
 from dataclasses import dataclass, field
 
 from mcp.server.mcpserver import Image, MCPServer
@@ -36,6 +37,8 @@ class Config:
     allow_execute_code: bool = False
     # 写文件的落点白名单：空 = 不允许 save_blend / export_glb
     allow_save_roots: list = field(default_factory=list)
+    # 待读补充指令时是否硬拦写操作（HUMAN_INTERRUPT）；关掉只留 piggyback 提示
+    human_gate: bool = True
 
 
 CONFIG = Config()
@@ -43,10 +46,38 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.4.0")
+mcp = MCPServer("blender-mcp-bridge", version="0.5.0")
+
+HUMAN_HINT = "用户在你运行期间补充了要求，先调 get_human_instructions 取走并按它调整计划"
+HUMAN_LATEST_CHARS = 120
+
+
+def _iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def _pending_summary() -> dict | None:
+    """有待读指令时给一个极小的摘要；没有就返回 None（绝不写 null 字段）。"""
+    items = HOST_WEB.peek_inbox()
+    if not items:
+        return None
+    latest = str(items[-1].get("text") or "")
+    if len(latest) > HUMAN_LATEST_CHARS:
+        latest = latest[: HUMAN_LATEST_CHARS - 1] + "…"
+    return {"count": len(items), "latest": latest, "hint": HUMAN_HINT}
 
 
 def _dumps(payload) -> str:
+    """所有文本工具的统一出口 —— piggyback 就挂在这里。
+
+    MCP 是请求-响应，服务端没法主动打断模型；模型下一次能读到的只有工具返回，
+    所以待读指令必须夹在任何一次工具返回里，否则它只能一直躺着。
+    （get_viewport_snapshot 返回 Image，不经这里，见 NOTES。）
+    """
+    if isinstance(payload, dict) and "human_pending" not in payload:
+        pending = _pending_summary()
+        if pending:
+            payload = {**payload, "human_pending": pending}
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -86,8 +117,34 @@ async def _refresh_gate() -> dict:
     return addon or {}
 
 
+def _human_interrupt(tool: str, items: list[dict]) -> ToolError:
+    """写操作被待读指令挡住时的错误体：原文、收到时间、下一步怎么办，一个都不少。"""
+    now = time.time()
+    body = {
+        "code": "HUMAN_INTERRUPT",
+        "tool": tool,
+        "count": len(items),
+        "instructions": [
+            {
+                "text": str(item.get("text") or ""),
+                "received_at": _iso(float(item.get("at") or now)),
+                "age_s": round(now - float(item.get("at") or now), 1),
+                "source": item.get("source") or "host",
+            }
+            for item in items
+        ],
+        "next": (
+            "先调 get_human_instructions 取走这些指令，按它判断是否需要改计划，"
+            "然后重试这次调用。取走之后同一批指令不会再拦。"
+        ),
+    }
+    return ToolError("HUMAN_INTERRUPT: " + json.dumps(body, ensure_ascii=False))
+
+
 async def _before_write(tool: str) -> None:
     addon = await _refresh_gate()
+    # 顺序是刻意的：暂停是人的手，优先于「有新要求」。人在喊停的时候，
+    # 报 AI_PAUSED 比报 HUMAN_INTERRUPT 更贴近现场。
     try:
         GATE.before_write()
     except ToolGateError as exc:
@@ -95,6 +152,10 @@ async def _before_write(tool: str) -> None:
             f"{exc.code}: {exc.message}（当前相位 {GATE.phase.value}，"
             f"暂停里还有 {addon.get('inflight', 0)} 个写操作在跑）"
         ) from exc
+    if CONFIG.human_gate:
+        items = HOST_WEB.peek_inbox()
+        if items:
+            raise _human_interrupt(tool, items)
 
 
 @mcp.tool()
@@ -119,6 +180,7 @@ async def bridge_status() -> str:
         "server": BRIDGE.server_info,
         "frames_received": BRIDGE.frame_count,
         "gate": GATE.describe(),
+        "human_gate": {"enabled": CONFIG.human_gate, "pending": HOST_WEB.pending_count},
         "allow_execute_code": CONFIG.allow_execute_code,
         "save_roots": list(CONFIG.allow_save_roots),
         "host_page": f"http://127.0.0.1:{HOST_WEB.port}/" if HOST_WEB.running else None,
@@ -171,9 +233,35 @@ async def get_pause_state() -> str:
 
 @mcp.tool()
 async def get_human_instructions() -> str:
-    """取走用户在宿主页面输入的补充指令（取走即清空）。恢复后下一次规划前调用。"""
+    """取走用户在宿主页面补充的指令（取走即清空）。**任何时刻都可以调**，不必等暂停或恢复。
+
+    只要还有未读指令，任何写操作都会被 HUMAN_INTERRUPT 拦住（只拦写，读不受影响）；
+    取走后同一批不再拦。所以看到别的工具返回里带 human_pending 时，就该先调这个。
+    返回 taken_at（取走时刻）、count，以及每条指令的 text / received_at / age_s / source。
+    """
+    taken_at = time.time()
     items = HOST_WEB.drain_inbox()
-    return _dumps({"count": len(items), "items": items})
+    payload_items = []
+    for item in items:
+        at = float(item.get("at") or taken_at)
+        payload_items.append(
+            {
+                "text": str(item.get("text") or ""),
+                "at": at,
+                "received_at": _iso(at),
+                "age_s": round(taken_at - at, 1),
+                "source": item.get("source") or "host",
+            }
+        )
+    # 取走即空，所以这里不会带上 human_pending（有就说明刚又被塞了一条）
+    return _dumps(
+        {
+            "taken_at": taken_at,
+            "taken_at_iso": _iso(taken_at),
+            "count": len(items),
+            "items": payload_items,
+        }
+    )
 
 
 @mcp.tool()
@@ -408,6 +496,11 @@ def _parse_args(argv: list[str] | None = None) -> Config:
         help="允许 save_blend / export_glb 写文件的根目录（绝对路径，可多次）；不配则两个工具都不可用",
     )
     parser.add_argument(
+        "--no-human-gate",
+        action="store_true",
+        help="关掉「有待读补充指令时硬拦写操作」的开关（默认开）；piggyback 提示不受影响",
+    )
+    parser.add_argument(
         "--request-timeout",
         type=float,
         default=30.0,
@@ -425,6 +518,7 @@ def _parse_args(argv: list[str] | None = None) -> Config:
         request_timeout=args.request_timeout,
         allow_execute_code=bool(args.allow_execute_code),
         allow_save_roots=list(args.allow_save_root or []),
+        human_gate=not args.no_human_gate,
     )
 
 
@@ -468,6 +562,7 @@ async def _run() -> None:
         f"[blender-mcp-bridge] bridge={BRIDGE.address} web="
         f"{'http://127.0.0.1:%d/' % CONFIG.web_port if HOST_WEB.running else 'off'}"
         f" execute_code={'on' if CONFIG.allow_execute_code else 'off'}"
+        f" human_gate={'on' if CONFIG.human_gate else 'off'}"
         # 把文本层编码写进横幅：自检靠它断言「启动时真的切成 UTF-8 了」，
         # 手工排查时也能一眼看到是不是被环境变量按回 cp936。
         f" stdio={_stdio_encoding()}"

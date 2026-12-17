@@ -196,3 +196,21 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
 
 - 顺带一个语义提醒：`save_blend` 成功后返回 `applied: true` 但 `scene.changed: false`，这不是
   bug —— 存盘不改场景内容，指纹自然认为没变。判断是否真的落盘要看 `path` 与 `bytes`。
+
+## 补充指令的信道（阶段 5 踩的）
+
+- **MCP 没有服务端 → 模型的主动通道。** 唯一能保证模型读到的位置是「它下一次拿到的工具返回」，
+  所以 `_dumps`（16 个文本工具的统一出口）里注入 `human_pending`。**别指望 notification / 日志 /
+  stderr**：模型都不读。
+- **`get_viewport_snapshot` 漏在信道外**：它返回 `Image`（MCP 的图片内容块），不走 `_dumps`，
+  所以带不出 `human_pending`。真要用图片自查时，模型如果只调它，就看不见"用户刚说了话"。
+  这是已知的、刻意接受的缺口：给它塞文本会把图像返回变成混合内容块，收益不值。
+  缓解办法是写操作硬闸 —— 只要模型接下来要动场景，就一定会撞上 `HUMAN_INTERRUPT`。
+- **不要写 `human_pending: null`**：老调用方可能按"有 key 就有待读"来判，空值会让判断翻车。
+  没有待读就**整个 key 不出现**。
+- 硬闸只拦 `WRITE_OPS`，读操作必须放行：模型被挡住时得先去读指令，如果把读也拦了就是死锁。
+- 顺序是先暂停后待读。这两件事撞在一起时，`AI_PAUSED` 更贴近现场（人正在看场景）。
+- `--no-human-gate` 只关硬闸，**piggyback 照常送**：闸是"不许动"，piggyback 是"告诉你"，
+  两者不是同一个开关管的事。
+- `HostWeb.inbox` 会被 HTTP 线程（`/say`）与 asyncio 线程（工具调用）同时碰，
+  `append` / `clear` 不是跨线程原子的，已加 `_inbox_lock`；`peek_inbox` 只读不取走。
