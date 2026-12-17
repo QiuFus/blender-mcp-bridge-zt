@@ -163,3 +163,18 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
 - 覆盖不到：材质与节点、动画曲线、形态键、修改器内部参数、点/边/面坐标的具体数值。
 - 超过 500 个对象只算前 500 个，结果里 `truncated=true`，此时 `changed=false` 不能当作"没改"。
 - 想覆盖更多就得读几何数据，那会拖慢主线程——宁可说清边界，不假装全能。
+
+## 写文件白名单（4D 踩到的）
+
+- **Windows 上 `SO_REUSEADDR` 会把「端口被占」伪装成绑定成功**：`ThreadingHTTPServer` 默认
+  `allow_reuse_address = True`，两个进程能同时绑 8766 且都不报错，于是「宿主页面端口冲突」这条用例
+  一直撞不出来。改用一个 `allow_reuse_address = False` 的子类后，第二次绑定立刻抛
+  `[WinError 10048]`。**做端口冲突测试时必须先确认监听方没开 SO_REUSEADDR**，否则测的是假象。
+- 白名单校验的顺序是「绝对路径 → 拒绝 `..` → 后缀 → 父目录存在 → `realpath` 归一后比根」。
+  `..` 即便算下来还在根内也拒：这是最容易写错的一类绕过，宁可误拒。
+- 不比父目录也建：白名单只授权「写到已有的目录下」，不会替用户 `mkdir`，少一个权限来源。
+- `bpy.ops.wm.save_as_mainfile(copy=False)` 会改掉当前文件路径（`bpy.data.filepath`），返回里带
+  `previous_file` 就是为了让人知道原点在哪。
+- `export_scene.gltf` 失败时会留下一截不完整文件，所以两条写盘 op 都「失败即删残文件」。
+- `blmcp/paths.py` 刻意不 import bpy：这样 `tests/save_export_test.py` 能用 `importlib` 直接载入它
+  跑单测，不需要 Blender。

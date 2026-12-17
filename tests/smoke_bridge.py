@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import select
 import socket
 import sys
@@ -442,6 +443,55 @@ def stage_four() -> None:
         writer.close()
 
 
+def stage_five() -> None:
+    """写文件（阶段 4D）：真 Blender 里把场景存成 .blend、导成 .glb，并验白名单拒绝。"""
+    import tempfile
+
+    root = Path(tempfile.mkdtemp(prefix="blmcp_p5_"))
+    outside = Path(tempfile.mkdtemp(prefix="blmcp_p5_out_"))
+    roots = [str(root)]
+    writer = Conn()
+    try:
+        writer.call_pumped("hello", {})
+        blend = root / "stage5.blend"
+        saved = writer.call_pumped("save_blend", {"path": str(blend), "roots": roots})
+        saved_result = saved.get("result") or {}
+        size = os.path.getsize(blend) if blend.exists() else 0
+        record("save_blend",
+               saved.get("ok") is True and str(blend) == saved_result.get("path") and size > 0,
+               f"bytes={size}")
+
+        glb = root / "stage5.glb"
+        exported = writer.call_pumped("export_glb", {"path": str(glb), "roots": roots})
+        exported_result = exported.get("result") or {}
+        glb_size = os.path.getsize(glb) if glb.exists() else 0
+        record("export_glb",
+               exported.get("ok") is True and str(glb) == exported_result.get("path")
+               and glb_size > 1000,
+               f"bytes={glb_size}")
+
+        escape = writer.call_pumped("save_blend",
+                                    {"path": str(outside / "escape.blend"), "roots": roots})
+        record("save_rejects_outside",
+               escape.get("ok") is False and (escape.get("error") or {}).get("code") == "PATH_NOT_ALLOWED",
+               json.dumps(escape.get("error"), ensure_ascii=False)[:120])
+
+        dotdot = writer.call_pumped("save_blend",
+                                    {"path": str(root / ".." / "escape.blend"), "roots": roots})
+        record("save_rejects_dotdot",
+               dotdot.get("ok") is False and (dotdot.get("error") or {}).get("code") == "BAD_REQUEST",
+               json.dumps(dotdot.get("error"), ensure_ascii=False)[:120])
+
+        wrong = writer.call_pumped("export_glb", {"path": str(root / "x.txt"), "roots": roots})
+        record("export_rejects_suffix",
+               wrong.get("ok") is False and ".glb" in json.dumps(wrong.get("error"), ensure_ascii=False),
+               json.dumps(wrong.get("error"), ensure_ascii=False)[:120])
+    except Exception:  # noqa: BLE001
+        record("stage_five", False, traceback.format_exc(limit=4))
+    finally:
+        writer.close()
+
+
 def main() -> int:
     addon.register()
     record("register", True, f"v{addon.ADDON_VERSION}")
@@ -465,6 +515,7 @@ def main() -> int:
 
     stage_two()
     stage_four()
+    stage_five()
 
     status = addon.server_status()
     record("server_running", status["running"], json.dumps(status, ensure_ascii=False)[:160])

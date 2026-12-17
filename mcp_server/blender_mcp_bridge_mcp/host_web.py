@@ -17,6 +17,15 @@ from pathlib import Path
 HOST_DIR = Path(__file__).with_name("host")
 
 
+class _StrictHTTPServer(ThreadingHTTPServer):
+    """Windows 上 `SO_REUSEADDR` 允许两个进程绑同一端口，会把「端口被占」伪装成绑定成功。
+
+    关掉它才能真的发现端口冲突 —— 这正是多实例并存时最容易踩的一脚。
+    """
+
+    allow_reuse_address = False
+
+
 class HostWeb:
     def __init__(self, port: int = 8766) -> None:
         self.port = port
@@ -31,12 +40,23 @@ class HostWeb:
         self.frames_published = 0
         self.inbox: deque[dict] = deque(maxlen=100)
         self.on_stream_wanted = None  # 由 server 注入：回调 (bool) -> None
+        # 端口起不来时（多实例并存最常见）把原因留在对象上，让 bridge_status 能报出来，
+        # 而不是只在 stderr 打一行、用户和模型都看不到。
+        self.start_error: str | None = None
 
     # ---- 生命周期 -------------------------------------------------------
     def start(self, loop) -> None:
         self._loop = loop
         handler = _build_handler(self)
-        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), handler)
+        try:
+            self._server = _StrictHTTPServer(("127.0.0.1", self.port), handler)
+        except OSError as exc:
+            self.start_error = (
+                f"宿主页面端口 {self.port} 绑定失败：{exc}。"
+                f"另一个实例大概已经占着它 —— 换一个 --web-port，或者用 --no-web 只留 MCP 通道"
+            )
+            raise
+        self.start_error = None
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, name="blmcp-host", daemon=True)
         self._thread.start()

@@ -8,14 +8,15 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import os
 import time
 from typing import Any, Callable
 
 import bpy
 
-from . import capture, fingerprint, protocol, state
+from . import capture, fingerprint, paths, protocol, state
 
-ADDON_VERSION = "0.3.1"
+ADDON_VERSION = "0.4.0"
 
 
 def _scene():
@@ -832,6 +833,122 @@ def _safe_repr(value: Any) -> str | None:
         return "<无法表示>"
 
 
+def _file_facts(path: str) -> dict:
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    return {"path": path, "bytes": size, "size": _human_size(size)}
+
+
+def _human_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024.0 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{size} B"
+
+
+def _validated_output(params: dict, suffix: str, op_name: str) -> str:
+    """白名单校验：用 paths 模块做，报错码原样透出去。"""
+    try:
+        return paths.validate_output_path(params.get("path"), params.get("roots"), suffix)
+    except paths.PathRejected as exc:
+        raise protocol.BridgeError(exc.code, f"{op_name}: {exc.message}", **exc.extra) from exc
+
+
+def op_save_blend(params: dict) -> dict:
+    """把当前场景另存为 .blend。
+
+    这是唯一会写磁盘的地方之一，所以路径必须落在白名单根目录内（`--allow-save-root`）。
+    不做回滚：文件已经落盘就是落盘了，失败时只删掉这次写出的残文件，并在返回里说清。
+    """
+    target = _validated_output(params, ".blend", "save_blend")
+    before_fp = fingerprint.scene_fingerprint()
+    previous_file = bpy.data.filepath
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=target, copy=False)
+    except BaseException as exc:  # noqa: BLE001
+        with contextlib.suppress(OSError):
+            if os.path.exists(target):
+                os.remove(target)
+        message = f"{type(exc).__name__}: {exc}"
+        raise protocol.BridgeError(
+            "SAVE_FAILED",
+            f"save_blend 失败：{message}",
+            applied=False,
+            rolled_back=False,
+            atomic=False,
+            path=target,
+            scene=fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+        ) from exc
+    if not os.path.exists(target):
+        raise protocol.BridgeError(
+            "SAVE_FAILED", f"save_as_mainfile 返回了但目标文件不存在：{target}", path=target
+        )
+    facts = _file_facts(target)
+    facts.update(
+        {
+            "applied": True,
+            "rolled_back": False,
+            "atomic": True,
+            "previous_file": previous_file,
+            "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+        }
+    )
+    return facts
+
+
+def op_export_glb(params: dict) -> dict:
+    """导出一个 .glb（给非 Blender 的人看成果用）。
+
+    `selection=True` 只导选中对象，否则导整个场景。同样受白名单约束。
+    导出算子没生成文件就报错，生成了但中途抛错把残文件删掉，不留半截 glb。
+    """
+    target = _validated_output(params, ".glb", "export_glb")
+    use_selection = bool(params.get("selection"))
+    if use_selection:
+        selected = [obj for obj in bpy.context.scene.objects if obj.select_get()]
+        if not selected:
+            raise protocol.BridgeError(
+                "BAD_REQUEST", "selection=true 但当前没有选中的对象；先选中再导，或改用 selection=false"
+            )
+    before_fp = fingerprint.scene_fingerprint()
+    try:
+        bpy.ops.export_scene.gltf(filepath=target, export_format="GLB", use_selection=use_selection)
+    except BaseException as exc:  # noqa: BLE001
+        with contextlib.suppress(OSError):
+            if os.path.exists(target):
+                os.remove(target)
+        raise protocol.BridgeError(
+            "EXPORT_FAILED",
+            f"export_glb 失败：{type(exc).__name__}: {exc}",
+            applied=False,
+            rolled_back=False,
+            atomic=False,
+            path=target,
+            scene=fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+        ) from exc
+    if not os.path.exists(target):
+        raise protocol.BridgeError(
+            "EXPORT_FAILED",
+            f"glTF 导出算子返回了但目标文件不存在：{target}（检查场景里是否真的有待导出对象）",
+            path=target,
+        )
+    facts = _file_facts(target)
+    facts.update(
+        {
+            "applied": True,
+            "rolled_back": False,
+            "atomic": True,
+            "selection": use_selection,
+            "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+        }
+    )
+    return facts
+
+
 OPS: dict[str, Callable[[dict], Any]] = {
     protocol.OP_HELLO: op_hello,
     protocol.OP_PING: op_ping,
@@ -847,4 +964,6 @@ OPS: dict[str, Callable[[dict], Any]] = {
     protocol.OP_SET_MATERIAL_COLOR: op_set_material_color,
     protocol.OP_ADD_MODIFIER: op_add_modifier,
     protocol.OP_SET_MODIFIER_PARAM: op_set_modifier_param,
+    protocol.OP_SAVE_BLEND: op_save_blend,
+    protocol.OP_EXPORT_GLB: op_export_glb,
 }

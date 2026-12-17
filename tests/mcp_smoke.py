@@ -95,6 +95,8 @@ async def run_client() -> None:
                 "set_material_color",
                 "add_modifier",
                 "set_modifier_param",
+                "save_blend",
+                "export_glb",
             }
             check("tools_listed", expected <= names, f"missing={sorted(expected - names)}")
 

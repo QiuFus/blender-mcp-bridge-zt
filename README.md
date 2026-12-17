@@ -23,7 +23,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.3.1**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.4.0**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -66,7 +66,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.3.1.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.4.0.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -121,6 +121,8 @@ python -m venv .venv
 | `set_material_color` | 建/改材质并设 `diffuse_color`（Solid 模式看的就是它） | 写（结构化，原子） |
 | `add_modifier` | 加修改器：subsurf / mirror / array，可带初始参数 | 写（结构化，原子） |
 | `set_modifier_param` | 改修改器参数，键名用 Blender 原生名 | 写（结构化，原子） |
+| `save_blend` | 另存为 `.blend`，**受白名单约束**，返回绝对路径与大小 | 写盘 |
+| `export_glb` | 导出 `.glb`（只导选中或整个场景），**受白名单约束** | 写盘 |
 | `execute_blender_code` | 执行任意 Python，**默认关闭** | 写（高风险） |
 | `open_blender` | 没桥接就拉起本机 Blender（自动装扩展、启用、`start_server`）并等 hello；已有就复用。**不会关闭 Blender** | 本地进程 |
 
@@ -152,6 +154,23 @@ python -m venv .venv
 `open_blender` 的探测顺序：`BLENDER_EXE` → 仓库上层 `Tools\Blender-*\blender.exe`（本项目惯例，
 不装 Program Files）→ `Program Files\Blender Foundation\Blender*`。**不走 PATH**。
 8765 上已经在跑桥接（能收到 hello）就直接复用；端口被别的程序占着会立刻报错，不会白等 90 秒。
+
+## 存盘与导出（阶段 4D）
+
+`save_blend(path)` 与 `export_glb(path, selection=False)` 是唯一会往磁盘写文件的两个工具，所以路径受
+**白名单**约束：启动 MCP Server 时用 `--allow-save-root <绝对目录>` 声明允许写的根目录（**可多次**）。
+没配白名单时两个工具直接报 `NO_SAVE_ROOT` 并说明怎么配，不会去猜一个目录。
+
+被拒的四种情况（报错文案稳定，自检会断言）：
+
+- 相对路径 → `BAD_REQUEST`（落点取决于启动目录，不可控）；
+- 路径里出现 `..` → `BAD_REQUEST`（即便算下来还在白名单内也拒，这是最好绕的写法）；
+- 规范化后落在所有根目录之外 → `PATH_NOT_ALLOWED`（用 `realpath` 比，挡符号链接与大小写差异）；
+- 后缀不对（`save_blend` 只收 `.blend`，`export_glb` 只收 `.glb`）→ `BAD_REQUEST`。
+
+两个工具都会返回 `path`（实际写入的绝对路径）、`bytes`、`size`；写失败会把这次写出的残文件删掉，
+不留半截 `.glb`。它们同样是写操作：暂停期间拒绝（`AI_PAUSED`）、不设超时。
+`export_glb` 的 `selection=True` 只导选中对象；一个都没选会直接报错，不会悄悄导成空文件。
 
 ## 暂停与原子性
 
@@ -196,11 +215,12 @@ python -m venv .venv
 `bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟是手动 pump 的，
 覆盖不到 timers 这一层）。
 
-`check.ps1` 依次校验 13 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
-暂停状态机 + 写操作 + 四个建模工具，38 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，
+`check.ps1` 依次校验 14 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
+暂停状态机 + 写操作 + 四个建模工具 + 存盘/导出，43 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，
 不需要 Blender，16 项断言）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio
 行上限把读循环打死）、宿主页面 SSE 结构、相位馈值、中文名 stdio 往返（cp936 环境下横幅必须报 UTF-8）、
-建模工具协议与错误分支、`open_blender` 复用与端口占用。全部通过才返回 0。
+建模工具协议与错误分支、`open_blender` 复用与端口占用、写文件白名单与宿主页面端口冲突。
+全部通过才返回 0。
 
 真机启动那条（`open_blender` 真的拉起 Blender 并抓一张图）不进自检——它要弹窗：
 `.venv\Scripts\python.exe tests\e2e_phase4.py`，产物落在工作区 `acceptance\`。
@@ -237,11 +257,12 @@ TCP，一行一条 JSON：
 错误码目前有 `BAD_REQUEST` / `UNKNOWN_OP` / `NOT_FOUND` / `NO_VIEWPORT` / `CAPTURE_FAILED` /
 `TIMEOUT` / `TOO_LARGE` / `INTERNAL`，阶段 2 增加 `AI_PAUSED` / `NEED_SCENE_SYNC` /
 `EXECUTE_CODE_DISABLED` / `WRITE_FAILED` / `EXECUTE_FAILED`，阶段 4 增加 `NAME_EXISTS` /
-`REQUIRES_FORCE` / `MODIFIER_EXISTS`。
+`REQUIRES_FORCE` / `MODIFIER_EXISTS`，4D 增加 `PATH_NOT_ALLOWED` / `NO_SAVE_ROOT` /
+`SAVE_FAILED` / `EXPORT_FAILED`。
 
-写操作有 `set_object_transform`、`execute_code`，以及四个建模工具底下这五个 op
+写操作有 `set_object_transform`、`execute_code`、四个建模工具底下这五个 op
 （`create_primitive` / `delete_object` / `set_material_color` / `add_modifier` /
-`set_modifier_param`），且：
+`set_modifier_param`），以及两个写盘 op（`save_blend` / `export_glb`），且：
 
 - 暂停期间直接拒（`AI_PAUSED`），**不排队等着恢复**；
 - 不设请求超时，服务端不会中途放弃；
@@ -256,6 +277,8 @@ TCP，一行一条 JSON：
   已完成
 - ~~阶段 4B-min：`create_primitive` / `delete_object` / `set_material_color` /
   `add_modifier` / `set_modifier_param`~~ 已完成
+- ~~阶段 4D：`save_blend` / `export_glb`（`--allow-save-root` 白名单、`PATH_NOT_ALLOWED`）、
+  `--no-web` 不占 8766、宿主页面端口冲突回到工具返回里~~ 已完成
 - 阶段 3：人工修改同步 `get_human_changes`、恢复后强制 `scene_sync`
 - 阶段 4C：视口内状态条（IDLE / RUNNING / PAUSED）与一键暂停
 

@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import sys
 import time
 
@@ -39,7 +40,7 @@ def scene_state() -> dict:
         "unit_scale": 1.0,
         "collections": [{"name": "Collection", "objects": 2}],
         "pause": pause_state(),
-        "addon_version": "0.3.0",
+        "addon_version": "0.4.0",
         "blender_version": "5.3.1",
     }
 
@@ -317,10 +318,38 @@ async def push_frames(writer: asyncio.StreamWriter) -> None:
         await writer.drain()
 
 
+def output_result(params: dict, suffix: str, op: str) -> dict:
+    """模拟 save_blend / export_glb：白名单规则跟真插件一致，只是不真写文件。"""
+    if paused():
+        return rejected(op)
+    roots = params.get("roots") or []
+    if not roots:
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "没有配置保存白名单"}}
+    path = str(params.get("path") or "")
+    if not path:
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "path 必须是非空字符串"}}
+    if ".." in path.replace("\\", "/").split("/"):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": f"path 里不允许出现 ..（{path}）"}}
+    if not path.lower().endswith(suffix):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": f"path 必须以 {suffix} 结尾（{path}）"}}
+    lowered = os.path.normcase(os.path.abspath(path))
+    if not any(lowered.startswith(os.path.normcase(os.path.abspath(r))) for r in roots):
+        return {"ok": False, "error": {"code": "PATH_NOT_ALLOWED",
+                                       "message": f"{path} 不在保存白名单里：{roots}"}}
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": op, "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "path": path, "bytes": 4096, "size": "4.0 KB", "applied": True,
+        "rolled_back": False, "atomic": True,
+        "selection": bool(params.get("selection")),
+        "scene": {"changed": False, "before": "aaa", "after": "aaa"},
+    }}
+
+
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         writer.write(
-            json.dumps({"event": "hello", "addon": "blender_mcp_bridge", "version": "0.3.0",
+            json.dumps({"event": "hello", "addon": "blender_mcp_bridge", "version": "0.4.0",
                         "protocol": 1}).encode("utf-8") + b"\n"
         )
         await writer.drain()
@@ -360,6 +389,10 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 payload = {"id": request_id, **modifier_result(params)}
             elif op == "set_modifier_param":
                 payload = {"id": request_id, **modifier_param_result(params)}
+            elif op == "save_blend":
+                payload = {"id": request_id, **output_result(params, ".blend", "save_blend")}
+            elif op == "export_glb":
+                payload = {"id": request_id, **output_result(params, ".glb", "export_glb")}
             elif op == "get_scene_state":
                 payload = {"id": request_id, "ok": True, "result": scene_state()}
             elif op == "get_pause_state":

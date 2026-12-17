@@ -25,6 +25,8 @@ OP_DELETE_OBJECT = "delete_object"
 OP_SET_MATERIAL_COLOR = "set_material_color"
 OP_ADD_MODIFIER = "add_modifier"
 OP_SET_MODIFIER_PARAM = "set_modifier_param"
+OP_SAVE_BLEND = "save_blend"
+OP_EXPORT_GLB = "export_glb"
 OP_SUBSCRIBE = "subscribe"
 OP_UNSUBSCRIBE = "unsubscribe"
 
@@ -38,6 +40,8 @@ WRITE_OPS = frozenset(
         OP_SET_MATERIAL_COLOR,
         OP_ADD_MODIFIER,
         OP_SET_MODIFIER_PARAM,
+    OP_SAVE_BLEND,
+    OP_EXPORT_GLB,
     }
 )
 

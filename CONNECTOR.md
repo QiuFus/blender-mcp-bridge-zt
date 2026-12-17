@@ -20,6 +20,10 @@
 - `--bridge-port 8765`：Blender 插件里的桥接端口，默认就是它，改了这边也要跟着改。
 - `--web-port 8766`：宿主页面端口。**不要**加 `--no-web`，否则浏览器看不到实时视口。
 - **不要**加 `--allow-execute-code`，那会打开执行任意 Python 的开关，默认关着是有意的。
+- 要用 `save_blend` / `export_glb` 存盘导出，得加 `--allow-save-root <绝对目录>`（可多次），
+  例如 `--allow-save-root C:\Dpan\Qiufus_studio\plugins\out`。不加也能用其它工具，
+  但这两个会直接报 `NO_SAVE_ROOT` 告诉你缺什么；白名单外的路径、带 `..` 的路径、
+  后缀不对的路径一律拒绝（`PATH_NOT_ALLOWED` / `BAD_REQUEST`）。
 
 > `0.3.1` 起新增了 `open_blender` 工具，**连接器不需要为此加任何参数**：它用的是上面这几个参数
 > 推导出的端口（`--bridge-port`）和本机探测到的 blender.exe。想指定某个 Blender，设环境变量
@@ -28,6 +32,25 @@
 
 > venv 的位置注意：它在 `mcp_server\` 下面（`mcp_server\.venv\Scripts\python.exe`），
 > 不在仓库根目录。写 `.\venv\...` 会报「找不到文件」。
+
+## 同时开多个会话（多开推荐参数）
+
+默认端口是 8765（桥接）与 8766（宿主页面），**两个连接器/两个客户端同时跑就会撞**。
+每个会话给一份独立端口即可，两边互不干扰：
+
+```text
+会话 A: -X utf8 -m blender_mcp_bridge_mcp.server --bridge-port 8775 --web-port 8776 --allow-save-root <目录>
+会话 B: -X utf8 -m blender_mcp_bridge_mcp.server --bridge-port 8785 --web-port 8786 --allow-save-root <目录>
+```
+
+注意三点：
+
+- **`--bridge-port` 必须和 Blender 插件侧栏里填的端口一致**。插件一次只服务一个端口，
+  所以多开的正确姿势是「每个 Blender 实例配一个端口」，不是两个 server 抢同一个 8765。
+- 宿主页面端口被别的进程占着时，server 不会崩，而是把这个错误写进 `bridge_status` 的
+  `host_page_error` 字段（并非只打一行 stderr 让人看不见）——看到它就换个 `--web-port`。
+- 只想接 MCP、不看页面：加 `--no-web`，这时**完全不占用** 8766，`bridge_status` 的
+  `host_page_error` 为 `null`。
 
 ## 首次保存提示「运行失败」
 
@@ -44,7 +67,7 @@
    能看到这份返回，就说明 stdio 握手和工具调用这条路是通的。
 2. **桥接通不通**：打开 Blender，3D 视图按 `N` → 侧栏 **MCP Bridge** → 点「启动桥接」。
    再调一次 `bridge_status`，`connected` 应变成 `true`，`addon.version` 与 `server_info.version`
-   都是当前版本（`0.3.1`）。两边不一致 = 装的不是新版，去 `编辑 > 偏好设置 > 扩展` 核对。
+   都是当前版本（`0.4.0`）。两边不一致 = 装的不是新版，去 `编辑 > 偏好设置 > 扩展` 核对。
 3. **中文不乱码**：让 Agent 建一个中文名物体（例如「顽皮少年」），再 `list_objects` 读回来，
    名字要逐字等于「顽皮少年」。看到 `??`、`��`、`\u` 转义，就是编码没对上——
    检查参数里有没有 `-X utf8`，环境变量里有没有把 `PYTHONIOENCODING` 设成 cp936。

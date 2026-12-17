@@ -10,7 +10,7 @@ import asyncio
 import base64
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -34,6 +34,8 @@ class Config:
     request_timeout: float = 30.0
     # 任意代码执行和「改个物体位置」不是一个风险级，单独一个开关，默认关。
     allow_execute_code: bool = False
+    # 写文件的落点白名单：空 = 不允许 save_blend / export_glb
+    allow_save_roots: list = field(default_factory=list)
 
 
 CONFIG = Config()
@@ -41,7 +43,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.3.1")
+mcp = MCPServer("blender-mcp-bridge", version="0.4.0")
 
 
 def _dumps(payload) -> str:
@@ -118,7 +120,10 @@ async def bridge_status() -> str:
         "frames_received": BRIDGE.frame_count,
         "gate": GATE.describe(),
         "allow_execute_code": CONFIG.allow_execute_code,
+        "save_roots": list(CONFIG.allow_save_roots),
         "host_page": f"http://127.0.0.1:{HOST_WEB.port}/" if HOST_WEB.running else None,
+        # 端口被另一个实例占着时，这里必须说清 —— 只在 stderr 打一行，模型和用户都看不见
+        "host_page_error": HOST_WEB.start_error,
         "host_clients": HOST_WEB.clients,
         "addon": addon_payload,
         "addon_error": addon_error,
@@ -325,6 +330,50 @@ async def open_blender(timeout: float = 90.0) -> str:
     return _dumps(result)
 
 
+@mcp.tool()
+async def save_blend(path: str) -> str:
+    """把当前场景另存为 .blend，返回实际写入的绝对路径与文件大小。
+
+    路径白名单：只有启动时用 `--allow-save-root <绝对目录>`（可多次）声明过的目录下才允许写。
+    没配白名单时本工具直接报错并说明怎么配。拒绝 `..`、拒绝逃逸到白名单外、拒绝非 `.blend` 后缀。
+    这是写盘操作：暂停期间会被拒绝（AI_PAUSED），失败会删掉这次的残文件。
+    """
+    if not CONFIG.allow_save_roots:
+        raise ToolError(
+            "NO_SAVE_ROOT: 没有配置保存白名单，save_blend 与 export_glb 都不可用。"
+            "在连接器参数（或直接启动命令）里加 --allow-save-root <绝对目录>，可多次；"
+            "例如 --allow-save-root C:\\Dpan\\Qiufus_studio\\plugins\\out。"
+        )
+    await _before_write("save_blend")
+    result = await _call_detailed(
+        "save_blend", {"path": path, "roots": list(CONFIG.allow_save_roots)}
+    )
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def export_glb(path: str, selection: bool = False) -> str:
+    """把场景导出成 .glb（给非 Blender 的人看成果），返回路径与大小。
+
+    selection=true 只导选中对象，否则导整个场景。同样受 `--allow-save-root` 白名单约束：
+    没配白名单直接报错，`..`、白名单外的路径、非 `.glb` 后缀一律拒绝。
+    写盘操作，暂停期间会被拒绝（AI_PAUSED）。
+    """
+    if not CONFIG.allow_save_roots:
+        raise ToolError(
+            "NO_SAVE_ROOT: 没有配置保存白名单，save_blend 与 export_glb 都不可用。"
+            "在连接器参数（或直接启动命令）里加 --allow-save-root <绝对目录>，可多次。"
+        )
+    await _before_write("export_glb")
+    result = await _call_detailed(
+        "export_glb",
+        {"path": path, "selection": bool(selection), "roots": list(CONFIG.allow_save_roots)},
+    )
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
 async def _on_stream_wanted(wanted: bool) -> None:
     """宿主页面有人打开就开始推流，没人就停，省掉空转的视口渲染。"""
     try:
@@ -352,6 +401,13 @@ def _parse_args(argv: list[str] | None = None) -> Config:
         help="允许 execute_blender_code 执行任意 Python（默认关闭，风险自担）",
     )
     parser.add_argument(
+        "--allow-save-root",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="允许 save_blend / export_glb 写文件的根目录（绝对路径，可多次）；不配则两个工具都不可用",
+    )
+    parser.add_argument(
         "--request-timeout",
         type=float,
         default=30.0,
@@ -368,6 +424,7 @@ def _parse_args(argv: list[str] | None = None) -> Config:
         height=args.height,
         request_timeout=args.request_timeout,
         allow_execute_code=bool(args.allow_execute_code),
+        allow_save_roots=list(args.allow_save_root or []),
     )
 
 
