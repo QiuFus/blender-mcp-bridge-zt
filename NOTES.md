@@ -54,7 +54,7 @@
 
 - 8765：插件侧桥接（只绑 127.0.0.1）
 - 8766：宿主页面（只绑 127.0.0.1）
-- 自检占用 8791 / 8792 / 8793 / 8794 / 8795 / 8796 / 8799 / 8801，正常使用不会冲突
+- 自检占用 8791 / 8792 / 8793 / 8794 / 8795 / 8796 / 8798 / 8799 / 8801，正常使用不会冲突
 - `--web-port` 早先静默失效（永远监听 8766），已修：`main()` 里回填 `HOST_WEB.port`。
   自检第 9 步用 8795 起宿主页面，端口若又被忽略会立刻连不上而 FAIL
 
@@ -67,6 +67,22 @@
 - 这个错在 PowerShell 7 下只是 stderr 里一条警告，脚本照常过；在 **Windows PowerShell 5.1** 下
   会被 `$ErrorActionPreference = 'Stop'` 升级成 `NativeCommandError` 终止整步 —— 也就是
   “7 过了 5.1 挂”，排查时先看是不是这个。
+
+## 编码：中文对象名与 cp936
+
+- Windows 下 Python 的 `sys.stdin/stdout` 默认跟控制台代码页走（常见 **cp936**），而工具要收发
+  「顽皮少年」这类中文名。server 的 `main()` 第一行调 `_force_utf8_stdio()`，把两个文本流
+  `reconfigure(encoding="utf-8", errors="strict")`；横幅里会打印 `stdio=utf-8`，自检靠它断言。
+- **删掉这层改写，自检端到端仍然会绿**：本仓库 `.venv` 里的 MCP SDK 在
+  `mcp/server/stdio.py` 已经用 `_UnownedTextWrapper(stdin_buffer, encoding="utf-8")` 包住 fd 的
+  二进制缓冲，客户端 `StdioServerParameters.encoding` 默认也是 `"utf-8"`。也就是说 SDK-to-SDK
+  本来就强制 UTF-8，`reconfigure` 属于兜底层（防 SDK 版本回退、防直接写 `sys.stdout` 的路径）。
+  负向证据因此落在两处：横幅变成 `stdio=gbk`（自检立刻红），以及**对端跟 cp936 走时**中文名
+  整段变成 `��Ƥ����`（这正是 README 要求参数里带 `-X utf8` 的原因）。
+- 断代码别用 `cp936`（那是代码页号，Python 认的编码名是 `gbk`）：`PYTHONIOENCODING=cp936` 时
+  `sys.stdout.encoding` 打印出来是 `gbk`。
+- `tests/utf8_stdio_test.py` 起 server 时**必须留一个空的 stdin 管道**。管道立刻 EOF，进程起来
+  就退，横幅照打但端口没在听，后面连接会像是「端口不通」。
 
 ## check.ps1 的两条硬约束
 

@@ -137,7 +137,7 @@ function Resolve-Python([string]$explicit) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '1/10 文件齐备'
+Write-Step '1/11 文件齐备'
 $required = @(
     'blender_mcp_bridge\blender_manifest.toml',
     'blender_mcp_bridge\__init__.py',
@@ -152,7 +152,7 @@ if ($missing.Count -eq 0) { Write-Pass "核心文件齐全（$($required.Count) 
 else { Write-Fail "缺少文件：$($missing -join ', ')" }
 
 # ---------------------------------------------------------------------------
-Write-Step '2/10 定位 Blender'
+Write-Step '2/11 定位 Blender'
 $resolved = Resolve-Blender $Blender
 if ($resolved.Error) {
     $Blender = ''  # 清空，后面的步骤统一跳过，避免拿无效路径去调用
@@ -168,7 +168,7 @@ if ($resolved.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '3/10 扩展 manifest 校验'
+Write-Step '3/11 扩展 manifest 校验'
 if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
     $output = Invoke-Capture $Blender @('--command', 'extension', 'validate', $ExtDir)
     if ($output -match 'Success parsing TOML') { Write-Pass 'manifest 合法' }
@@ -201,7 +201,7 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '4/10 代码可编译'
+Write-Step '4/11 代码可编译'
 $resolvedPy = Resolve-Python $Python
 $Py = ''
 if ($resolvedPy.Error) {
@@ -214,7 +214,7 @@ if ($resolvedPy.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '5/10 Blender 后台协议冒烟'
+Write-Step '5/11 Blender 后台协议冒烟'
 if ($Blender) {
     $smoke = Join-Path $Tests 'smoke_bridge.py'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $smoke)
@@ -230,7 +230,7 @@ if ($Blender) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '6/10 MCP 工具冒烟（对着假桥接，不需要 Blender）'
+Write-Step '6/11 MCP 工具冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $probe = Invoke-Capture $Py @('-c', 'import mcp')
     if ($LASTEXITCODE -ne 0) {
@@ -252,7 +252,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '7/10 暂停门控冒烟（对着假桥接，不需要 Blender）'
+Write-Step '7/11 暂停门控冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $pauseSmoke = Join-Path $Tests 'mcp_pause_smoke.py'
     $output = Invoke-Capture $Py @($pauseSmoke)
@@ -268,7 +268,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '8/10 大帧回归（BridgeClient 真实路径）'
+Write-Step '8/11 大帧回归（BridgeClient 真实路径）'
 if ($Py) {
     $frameTest = Join-Path $Tests 'client_frame_test.py'
     $output = Invoke-Capture $Py @($frameTest)
@@ -284,7 +284,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '9/10 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
+Write-Step '9/11 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $sseTest = Join-Path $Tests 'host_sse_test.py'
     $output = Invoke-Capture $Py @($sseTest)
@@ -300,7 +300,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '10/10 相位馈值（新起 server 首调 bridge_status）'
+Write-Step '10/11 相位馈值（新起 server 首调 bridge_status）'
 if ($Py) {
     $gateTest = Join-Path $Tests 'gate_parity_test.py'
     $output = Invoke-Capture $Py @($gateTest)
@@ -309,6 +309,22 @@ if ($Py) {
         Write-Pass "gate.phase 与插件端相位一致（$passed 项断言）"
     } else {
         Write-Fail 'bridge_status 报的相位与插件端不一致（新进程可能报 IDLE）'
+        Show-Tail $output 25
+    }
+} else {
+    Write-Skip '跳过：没有可用的 Python'
+}
+
+# ---------------------------------------------------------------------------
+Write-Step '11/11 中文名 stdio 往返（cp936 环境，不需要 Blender）'
+if ($Py) {
+    $utf8Test = Join-Path $Tests 'utf8_stdio_test.py'
+    $output = Invoke-Capture $Py @($utf8Test)
+    if ($output -match 'UTF8 OK') {
+        $passed = ([regex]::Matches($output, '\[ok\]')).Count
+        Write-Pass "中文对象名往返不乱码（$passed 项断言：横幅 stdio=utf-8 + 名字逐字相等）"
+    } else {
+        Write-Fail '中文名往返坏了（stdin/stdout 可能还在 cp936）'
         Show-Tail $output 25
     }
 } else {

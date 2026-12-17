@@ -15,7 +15,7 @@ import bpy
 
 from . import capture, fingerprint, protocol, state
 
-ADDON_VERSION = "0.2.0"
+ADDON_VERSION = "0.2.1"
 
 
 def _scene():

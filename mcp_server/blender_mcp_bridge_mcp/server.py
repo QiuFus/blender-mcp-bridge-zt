@@ -39,7 +39,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.2.0")
+mcp = MCPServer("blender-mcp-bridge", version="0.2.1")
 
 
 def _dumps(payload) -> str:
@@ -265,6 +265,29 @@ def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
+def _stdio_encoding() -> str:
+    """当前 stdout 文本层用的编码名，写进横幅给自检断言用（只有进程启动时会被改写一次）。"""
+    return str(getattr(sys.stdout, "encoding", "") or "unknown")
+
+
+def _force_utf8_stdio() -> None:
+    """把 stdin/stdout 的文本层钉成 UTF-8。
+
+    Windows 下 Python 的 stdio 默认跟控制台代码页走（常见 cp936），工具要收发
+    「顽皮少年」这类中文对象名，靠默认编码会在 JSON-RPC 里变成 GBK 字节，
+    对端按 UTF-8 读回来就是乱码。这里显式改写，客户端侧仍建议带 -X utf8（双保险）。
+    """
+    for name in ("stdin", "stdout"):
+        stream = getattr(sys, name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="strict")
+        except (OSError, ValueError) as exc:  # 极少数重定向场景改写不了，别把进程带走
+            log(f"[blender-mcp-bridge] {name} 切 UTF-8 失败：{exc}")
+
+
 async def _run() -> None:
     loop = asyncio.get_running_loop()
     if CONFIG.enable_web:
@@ -277,6 +300,9 @@ async def _run() -> None:
         f"[blender-mcp-bridge] bridge={BRIDGE.address} web="
         f"{'http://127.0.0.1:%d/' % CONFIG.web_port if HOST_WEB.running else 'off'}"
         f" execute_code={'on' if CONFIG.allow_execute_code else 'off'}"
+        # 把文本层编码写进横幅：自检靠它断言「启动时真的切成 UTF-8 了」，
+        # 手工排查时也能一眼看到是不是被环境变量按回 cp936。
+        f" stdio={_stdio_encoding()}"
     )
     try:
         await mcp.run_stdio_async()
@@ -287,6 +313,7 @@ async def _run() -> None:
 
 def main(argv: list[str] | None = None) -> None:
     global CONFIG, BRIDGE
+    _force_utf8_stdio()
     CONFIG = _parse_args(argv)
     # HostWeb 是模块导入时按默认 8766 建好的，这里必须把端口补进去；
     # 否则 --web-port 静默失效：banner 打印你给的端口，实际监听还是 8766。

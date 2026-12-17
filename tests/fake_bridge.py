@@ -32,7 +32,7 @@ def scene_state() -> dict:
         "fps": 24,
         "engine": "BLENDER_EEVEE",
         "camera": "Camera",
-        "object_count": 2,
+        "object_count": len(OBJECTS),
         "selected": ["Cube"],
         "active": "Cube",
         "mode": "OBJECT",
@@ -271,8 +271,23 @@ if __name__ == "__main__":
         choices=["RUNNING", "PAUSE_REQUESTED", "PAUSED"],
         help="启动时的暂停相位，用来复现「新起 server 首调 bridge_status 报错相位」",
     )
+    parser.add_argument(
+        "--extra-object",
+        default="",
+        help="再挂一个该名字的 MESH 对象（用来验证中文对象名经 stdio 往返不乱码）",
+    )
     args = parser.parse_args()
     PAUSE["phase"] = args.phase
+    if args.extra_object:
+        OBJECTS.append({
+            "name": args.extra_object,
+            "type": "MESH",
+            "location": [3.0, 0.0, 0.0],
+            "dimensions": [1.0, 1.0, 1.0],
+            "hide_viewport": False,
+            "hide_render": False,
+            "visible": True,
+        })
     if args.frame_bytes > len(TINY_JPEG):
         FRAME_PAYLOAD = TINY_JPEG + b"\x00" * (args.frame_bytes - len(TINY_JPEG))
     sys.exit(asyncio.run(main(args.port, args.port_span)))

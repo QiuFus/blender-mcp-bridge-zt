@@ -5,7 +5,9 @@
 当前进度：**阶段 1 与阶段 2 已完成** —— 场景查询、视口抓帧、低帧率实时推流、最小宿主页面，
 以及暂停交接（`RUNNING → PAUSE_REQUESTED → PAUSED`）、写操作门控 `AI_PAUSED`、
 结构化写 `set_object_transform`、单独的 `execute_blender_code` 开关。
-阶段 3（`get_human_changes`）尚未实现。
+阶段 3 方向已定：**不**做 MCP over HTTP。豆包客户端的「新建自定义连接器」支持 STDIO 直接拉起本地进程，
+所以本项目的定位就是 **本地 stdio MCP + 宿主页面观察**，连接器怎么填见 [`CONNECTOR.md`](CONNECTOR.md)。
+`get_human_changes` 尚未实现。
 
 ## 已验证范围
 
@@ -19,14 +21,14 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.2.0**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.2.1**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
 > **可编辑安装（`pip install -e .`）下，`pip show` 的版本不可信**：它在 `pip install` 那一刻冻结，
 > 之后源码版本变了也不跟着变。`python -c "import blender_mcp_bridge_mcp as m; print(m.__version__)"`
 > 读的是源码文件，只说明文件里写的值，不代表机器上装的那一份。本机实测过三者不一致：
-> 源码 `0.2.0` / `pip show` `0.1.0` / Blender 里装的 `0.1.0`。
+> 源码 `0.2.0` / `pip show` `0.1.0` / Blender 里装的 `0.1.0`（当时那次实测）。
 
 > 重装**同一个版本号**在 Blender 里不可靠（可能看似成功但文件没换）。升级时先
 > `extension remove blender_mcp_bridge` 再装新包；版本号变了就不用管这条。
@@ -62,7 +64,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-& "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.2.0.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.2.1.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -86,11 +88,15 @@ python -m venv .venv
   "mcpServers": {
     "blender": {
       "command": "<仓库路径>\\mcp_server\\.venv\\Scripts\\python.exe",
-      "args": ["-m", "blender_mcp_bridge_mcp.server", "--bridge-port", "8765", "--web-port", "8766"]
+      "args": ["-X", "utf8", "-m", "blender_mcp_bridge_mcp.server", "--bridge-port", "8765", "--web-port", "8766"]
     }
   }
 }
 ```
+
+`-X utf8` 是**双保险**里客户端那一半：server 自己启动时已把 stdin/stdout 的文本层改写为 UTF-8，
+但有些不带这层保证的对端会跟 Windows 代码页（cp936）走，中文对象名（如「顽皮少年」）在那条路上会
+变成 `��Ƥ����`。两端都钉 UTF-8 最省事，所以推荐参数里默认带上。
 
 启动后浏览器打开 `http://127.0.0.1:8766/` 就能看实时视口。不想起宿主页面加 `--no-web`。
 
@@ -153,9 +159,10 @@ python -m venv .venv
 `bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟是手动 pump 的，
 覆盖不到 timers 这一层）。
 
-`check.ps1` 依次校验 8 步：manifest、代码可编译、Blender 后台协议冒烟（只读链路 + 暂停状态机 +
-写操作，26 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，不需要 Blender，16 项断言）、
-大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio 行上限把读循环打死）。
+`check.ps1` 依次校验 11 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
+暂停状态机 + 写操作，26 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，不需要 Blender，
+16 项断言）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio 行上限把读循环打死）、
+宿主页面 SSE 结构、相位馈值、中文名 stdio 往返（cp936 环境下横幅必须报 UTF-8）。
 全部通过才返回 0。
 
 > **`check.ps1` 全绿 ≠ 机器上装的是新版。** 自检断言的是仓库里五处版本号互相一致、代码跑得通；
