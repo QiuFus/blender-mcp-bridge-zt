@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -26,8 +27,10 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 REPO = Path(__file__).resolve().parents[1]
 MCP_ROOT = REPO / "mcp_server"
-BRIDGE_PORT = 8796
-WEB_PORT = 8795
+DEFAULT_BRIDGE_PORT = 8796
+DEFAULT_WEB_PORT = 8795
+BRIDGE_PORT = DEFAULT_BRIDGE_PORT
+WEB_PORT = DEFAULT_WEB_PORT
 FAILURES: list[str] = []
 
 
@@ -35,6 +38,29 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"  [{'ok' if ok else 'FAIL'}] {name} {detail}")
     if not ok:
         FAILURES.append(f"{name}: {detail}")
+
+
+def port_from_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"{name}={raw!r} 不是端口号") from None
+
+
+def find_free_port(preferred: int, span: int = 20) -> int:
+    """先试默认端口，被占用就在后面顺延 span 个。"""
+    for candidate in range(preferred, preferred + span):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", candidate))
+            except OSError:
+                continue
+            return candidate
+    raise RuntimeError(f"{preferred}..{preferred + span - 1} 全被占用，可用环境变量指定端口")
 
 
 def start_fake_bridge(port: int) -> subprocess.Popen:
@@ -116,9 +142,17 @@ async def run() -> None:
     async with stdio_client(params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
-            check("host_web_up", await asyncio.to_thread(wait_web, WEB_PORT),
-                  f"http://127.0.0.1:{WEB_PORT}/state")
-            payloads = await asyncio.to_thread(read_events, WEB_PORT, 4.0)
+            if not await asyncio.to_thread(wait_web, WEB_PORT):
+                check("host_web_up", False,
+                      f"http://127.0.0.1:{WEB_PORT}/state 起不来"
+                      f"（端口被占用？可用 BLMCP_TEST_WEB_PORT 指定；--web-port 写过 bug 就永远监听 8766）")
+                return
+            check("host_web_up", True, f"http://127.0.0.1:{WEB_PORT}/state")
+            try:
+                payloads = await asyncio.to_thread(read_events, WEB_PORT, 4.0)
+            except Exception as exc:  # noqa: BLE001 - 连不上就是断言失败，不甩 traceback
+                check("events_reachable", False, f"{type(exc).__name__}: {exc}")
+                return
 
     frames = [p for p in payloads if p.get("type") == "frame"]
     check("frame_arrived", len(frames) > 0, f"收到 {len(frames)} 条 frame / 共 {len(payloads)} 条消息")
@@ -146,6 +180,18 @@ async def run() -> None:
 
 
 def main() -> int:
+    global BRIDGE_PORT, WEB_PORT
+    preferred_bridge = port_from_env("BLMCP_TEST_BRIDGE_PORT", DEFAULT_BRIDGE_PORT)
+    preferred_web = port_from_env("BLMCP_TEST_WEB_PORT", DEFAULT_WEB_PORT)
+    BRIDGE_PORT = find_free_port(preferred_bridge)
+    WEB_PORT = find_free_port(preferred_web)
+    if WEB_PORT == BRIDGE_PORT:
+        WEB_PORT = find_free_port(WEB_PORT + 1)
+    if BRIDGE_PORT != preferred_bridge:
+        print(f"  [note] 端口 {preferred_bridge} 被占用，桥接顺延到 {BRIDGE_PORT}")
+    if WEB_PORT != preferred_web:
+        print(f"  [note] 端口 {preferred_web} 被占用，宿主页面顺延到 {WEB_PORT}")
+
     process = start_fake_bridge(BRIDGE_PORT)
     try:
         asyncio.run(run())

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -25,7 +26,8 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 REPO = Path(__file__).resolve().parents[1]
 MCP_ROOT = REPO / "mcp_server"
-BRIDGE_PORT = 8793
+DEFAULT_BRIDGE_PORT = 8793
+BRIDGE_PORT = DEFAULT_BRIDGE_PORT
 ADDON_PHASE = "PAUSED"
 FAILURES: list[str] = []
 
@@ -34,6 +36,29 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"  [{'ok' if ok else 'FAIL'}] {name} {detail}")
     if not ok:
         FAILURES.append(f"{name}: {detail}")
+
+
+def port_from_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"{name}={raw!r} 不是端口号") from None
+
+
+def find_free_port(preferred: int, span: int = 20) -> int:
+    """先试默认端口，被占用就在后面顺延 span 个。"""
+    for candidate in range(preferred, preferred + span):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", candidate))
+            except OSError:
+                continue
+            return candidate
+    raise RuntimeError(f"{preferred}..{preferred + span - 1} 全被占用，可用环境变量指定端口")
 
 
 def start_fake_bridge(port: int, phase: str) -> subprocess.Popen:
@@ -99,6 +124,12 @@ async def run() -> None:
 
 
 def main() -> int:
+    global BRIDGE_PORT
+    preferred = port_from_env("BLMCP_TEST_BRIDGE_PORT", DEFAULT_BRIDGE_PORT)
+    BRIDGE_PORT = find_free_port(preferred)
+    if BRIDGE_PORT != preferred:
+        print(f"  [note] 端口 {preferred} 被占用，桥接顺延到 {BRIDGE_PORT}")
+
     process = start_fake_bridge(BRIDGE_PORT, ADDON_PHASE)
     try:
         asyncio.run(run())

@@ -2,7 +2,8 @@
 
 用法：
     python tests/fake_bridge.py --port 8799
-就绪时打印 READY，然后一直服务到被 Ctrl+C 或父进程杀掉。
+就绪时打印 `READY <端口>`（给定端口被占用会自动顺延，实际端口看这一行），
+然后一直服务到被 Ctrl+C 或父进程杀掉。
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import argparse
 import asyncio
 import base64
 import json
+import sys
 import time
 
 # 1x1 的合法 JPEG，仅用于验证 base64 编解码与内容类型，不校验画面。
@@ -227,16 +229,36 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
             pass
 
 
-async def main(port: int) -> None:
-    server = await asyncio.start_server(handle, "127.0.0.1", port)
-    print("READY", flush=True)
-    async with server:
-        await server.serve_forever()
+async def main(port: int, span: int = 20) -> int:
+    """先试给定端口，被占用就顺延；stdout 只打印 `READY <实际端口>`。"""
+    last_error: Exception | None = None
+    for candidate in range(port, port + span):
+        try:
+            server = await asyncio.start_server(handle, "127.0.0.1", candidate)
+        except OSError as exc:
+            last_error = exc
+            if candidate == port:
+                print(f"端口 {port} 被占用（{exc}），尝试顺延", file=sys.stderr, flush=True)
+            continue
+        if candidate != port:
+            print(f"已顺延到 {candidate}", file=sys.stderr, flush=True)
+        print(f"READY {candidate}", flush=True)
+        async with server:
+            await server.serve_forever()
+        return 0
+    print(f"FAIL {port}..{port + span - 1} 全部被占用（{last_error}）", flush=True)
+    return 2
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8799)
+    parser.add_argument(
+        "--port-span",
+        type=int,
+        default=20,
+        help="端口被占用时向后顺延的次数",
+    )
     parser.add_argument(
         "--frame-bytes",
         type=int,
@@ -253,4 +275,4 @@ if __name__ == "__main__":
     PAUSE["phase"] = args.phase
     if args.frame_bytes > len(TINY_JPEG):
         FRAME_PAYLOAD = TINY_JPEG + b"\x00" * (args.frame_bytes - len(TINY_JPEG))
-    asyncio.run(main(args.port))
+    sys.exit(asyncio.run(main(args.port, args.port_span)))
