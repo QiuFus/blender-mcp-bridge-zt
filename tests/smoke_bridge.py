@@ -294,6 +294,107 @@ def stage_two() -> None:
         writer.close()
 
 
+def stage_four() -> None:
+    """阶段 4：建模写操作在真 Blender 里跑一遍（不只是「工具能返回」）。
+
+    每条都验结果与现场：重名没人偷偷加 .001、scale=0 在建之前就被拒、
+    修改器参数真落到了 geometry 上、材质颜色写的是 diffuse_color。
+    """
+    writer = Conn()
+    try:
+        found = writer.call_pumped("create_primitive",
+                                   {"type": "cube", "name": "P4_Cube", "location": [2.0, 0.0, 0.0]})
+        result = found.get("result") or {}
+        record("create_primitive",
+               found.get("ok") is True and result.get("applied") is True
+               and bpy.data.objects.get("P4_Cube") is not None,
+               json.dumps(result.get("scene"), ensure_ascii=False)[:120])
+
+        duplicate = writer.call_pumped("create_primitive", {"type": "cube", "name": "P4_Cube"})
+        error = duplicate.get("error") or {}
+        record("create_primitive_name_exists",
+               duplicate.get("ok") is False and error.get("code") == "NAME_EXISTS"
+               and len(bpy.data.objects) == result.get("scene", {}).get("objects_after", 0),
+               f"code={error.get('code')} objects={len(bpy.data.objects)}")
+        record("create_primitive_no_auto_suffix", "P4_Cube.001" not in bpy.data.objects,
+               "Blender 偷偷加了 .001，说明重名没被拦住")
+
+        zero_scale = writer.call_pumped(
+            "create_primitive", {"type": "cube", "name": "P4_Zero", "scale": [1.0, 0.0, 1.0]}
+        )
+        zero_error = zero_scale.get("error") or {}
+        record("create_primitive_zero_scale_rejected",
+               zero_scale.get("ok") is False and zero_error.get("code") == "BAD_REQUEST"
+               and bpy.data.objects.get("P4_Zero") is None,
+               f"code={zero_error.get('code')}")
+
+        modifier = writer.call_pumped("add_modifier",
+                                      {"name": "P4_Cube", "type": "subsurf",
+                                       "params": {"levels": 2}})
+        mod_result = modifier.get("result") or {}
+        obj = bpy.data.objects.get("P4_Cube")
+        mod = obj.modifiers.get(mod_result.get("modifier") or "") if obj else None
+        record("add_modifier",
+               modifier.get("ok") is True and mod is not None and int(mod.levels) == 2,
+               f"levels={getattr(mod, 'levels', None)}")
+
+        param = writer.call_pumped("set_modifier_param",
+                                   {"name": "P4_Cube", "modifier": mod.name, "params": {"levels": 4}})
+        param_result = param.get("result") or {}
+        record("set_modifier_param",
+               param.get("ok") is True and int(mod.levels) == 4
+               and (param_result.get("before") or {}).get("levels") == 2,
+               f"levels={mod.levels} before={(param_result.get('before') or {}).get('levels')}")
+
+        bad_param = writer.call_pumped("set_modifier_param",
+                                       {"name": "P4_Cube", "modifier": mod.name,
+                                        "params": {"nonsense": 1}})
+        bad_error = bad_param.get("error") or {}
+        record("set_modifier_param_unknown_key",
+               bad_param.get("ok") is False and bad_error.get("code") == "BAD_REQUEST"
+               and int(mod.levels) == 4,
+               f"code={bad_error.get('code')} levels={mod.levels}")
+
+        material = writer.call_pumped(
+            "set_material_color",
+            {"name": "P4_Cube", "color": [0.9, 0.1, 0.1], "material": "P4_Red"},
+        )
+        mat_result = material.get("result") or {}
+        mat = bpy.data.materials.get(mat_result.get("material") or "")
+        solid_color = tuple(round(float(v), 4) for v in mat.diffuse_color[:3]) if mat else None
+        record("set_material_color",
+               material.get("ok") is True and mat is not None
+               and solid_color == (0.9, 0.1, 0.1),
+               f"diffuse_color={solid_color}（Solid 模式看的就是这个）")
+        record("set_material_color_slot_bound",
+               bool(obj.material_slots) and obj.material_slots[0].material == mat,
+               f"slots={[s.material.name if s.material else None for s in obj.material_slots]}")
+
+        camera_color = writer.call_pumped("set_material_color",
+                                          {"name": "Camera", "color": [1.0, 1.0, 1.0]})
+        camera_error = camera_color.get("error") or {}
+        record("set_material_color_no_slots",
+               camera_color.get("ok") is False and camera_error.get("code") == "BAD_REQUEST",
+               f"code={camera_error.get('code')}")
+
+        camera_delete = writer.call_pumped("delete_object", {"name": "Camera"})
+        camera_delete_error = camera_delete.get("error") or {}
+        record("delete_camera_requires_force",
+               camera_delete.get("ok") is False
+               and camera_delete_error.get("code") == "REQUIRES_FORCE"
+               and bpy.data.objects.get("Camera") is not None,
+               f"code={camera_delete_error.get('code')}")
+
+        deleted = writer.call_pumped("delete_object", {"name": "P4_Cube"})
+        record("delete_object",
+               deleted.get("ok") is True and bpy.data.objects.get("P4_Cube") is None,
+               json.dumps((deleted.get("result") or {}).get("scene"), ensure_ascii=False)[:120])
+    except Exception:  # noqa: BLE001
+        record("stage_four", False, traceback.format_exc(limit=4))
+    finally:
+        writer.close()
+
+
 def main() -> int:
     addon.register()
     record("register", True, f"v{addon.ADDON_VERSION}")
@@ -316,6 +417,7 @@ def main() -> int:
         record("client_worker", False, "40 秒内没有完成（主线程 pump 没喂上）")
 
     stage_two()
+    stage_four()
 
     status = addon.server_status()
     record("server_running", status["running"], json.dumps(status, ensure_ascii=False)[:160])

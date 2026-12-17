@@ -20,11 +20,26 @@ OP_GET_PAUSE_STATE = "get_pause_state"
 OP_REQUEST_PAUSE = "request_pause"
 OP_SET_OBJECT_TRANSFORM = "set_object_transform"
 OP_EXECUTE_CODE = "execute_code"
+OP_CREATE_PRIMITIVE = "create_primitive"
+OP_DELETE_OBJECT = "delete_object"
+OP_SET_MATERIAL_COLOR = "set_material_color"
+OP_ADD_MODIFIER = "add_modifier"
+OP_SET_MODIFIER_PARAM = "set_modifier_param"
 OP_SUBSCRIBE = "subscribe"
 OP_UNSUBSCRIBE = "unsubscribe"
 
 # 会改场景的操作。暂停期间一律拒绝，且不设超时（不允许「客户端先放弃、服务端后执行」）。
-WRITE_OPS = frozenset({OP_SET_OBJECT_TRANSFORM, OP_EXECUTE_CODE})
+WRITE_OPS = frozenset(
+    {
+        OP_SET_OBJECT_TRANSFORM,
+        OP_EXECUTE_CODE,
+        OP_CREATE_PRIMITIVE,
+        OP_DELETE_OBJECT,
+        OP_SET_MATERIAL_COLOR,
+        OP_ADD_MODIFIER,
+        OP_SET_MODIFIER_PARAM,
+    }
+)
 
 # 只碰插件自己的状态、不需要进主线程队列的操作（暂停请求要能立刻生效，
 # 不能跟正在跑的写操作排在同一个队列后面）。

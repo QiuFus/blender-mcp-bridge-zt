@@ -15,8 +15,10 @@ from dataclasses import dataclass
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from . import __version__
 from .client import BridgeCallError, BridgeClient, BridgeUnavailable
 from .host_web import HostWeb
+from .launcher import open_blender as launch_blender
 from .state_machine import PauseGate, ToolGateError
 
 
@@ -39,7 +41,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.2.1")
+mcp = MCPServer("blender-mcp-bridge", version="0.3.0")
 
 
 def _dumps(payload) -> str:
@@ -211,6 +213,115 @@ async def execute_blender_code(code: str) -> str:
     await _before_write("execute_blender_code")
     result = await _call_detailed("execute_code", {"code": code})
     GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def create_primitive(
+    type: str,
+    name: str,
+    location: list[float] | None = None,
+    scale: list[float] | None = None,
+    rotation: list[float] | None = None,
+) -> str:
+    """新建一个基础几何体：type 取 cube / sphere / cylinder / plane。
+
+    重名直接报 NAME_EXISTS（不会静默改成 .001）。失败会把新建的对象删掉，
+    返回里 applied / rolled_back / atomic / scene.changed 说明到底改没改。
+    暂停期间会被拒绝（AI_PAUSED）。
+    """
+    await _before_write("create_primitive")
+    params: dict = {"type": type, "name": name}
+    if location is not None:
+        params["location"] = list(location)
+    if scale is not None:
+        params["scale"] = list(scale)
+    if rotation is not None:
+        params["rotation"] = list(rotation)
+    result = await _call_detailed("create_primitive", params)
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def delete_object(name: str, force: bool = False) -> str:
+    """按名字删对象。目标是相机或灯光时必须显式 force=true（删掉可能让渲染/抓帧失效）。"""
+    await _before_write("delete_object")
+    result = await _call_detailed("delete_object", {"name": name, "force": bool(force)})
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def set_material_color(
+    name: str,
+    color: list[float],
+    material: str = "",
+) -> str:
+    """给对象建/改材质并设 diffuse_color（Solid 模式视口看到的就是它，不是节点 Base Color）。
+
+    color 用 0..1 的 [r, g, b] 或 [r, g, b, a]。对象没有材质槽时会新建一个。
+    """
+    await _before_write("set_material_color")
+    params: dict = {"name": name, "color": list(color)}
+    if material:
+        params["material"] = material
+    result = await _call_detailed("set_material_color", params)
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def add_modifier(
+    name: str,
+    type: str,
+    modifier_name: str = "",
+    params: dict | None = None,
+) -> str:
+    """给对象加修改器：type 取 subsurf（细分）/ mirror（镜像）/ array（阵列）。
+
+    params 里直接用 Blender 原生属性名（如 levels、count、use_axis），只开放常用几个。
+    """
+    await _before_write("add_modifier")
+    payload: dict = {"name": name, "type": type}
+    if modifier_name:
+        payload["modifier_name"] = modifier_name
+    if params:
+        payload["params"] = params
+    result = await _call_detailed("add_modifier", payload)
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def set_modifier_param(name: str, modifier: str, params: dict) -> str:
+    """改修改器参数，键名用 Blender 原生名；不认识的键会报 BAD_REQUEST 并列出可用的。"""
+    await _before_write("set_modifier_param")
+    result = await _call_detailed(
+        "set_modifier_param", {"name": name, "modifier": modifier, "params": params}
+    )
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def open_blender(timeout: float = 90.0) -> str:
+    """确保本机有 Blender 在跑、桥接已开：没有就拉起来，已经有了就复用。
+
+    做的事：探测 blender.exe（BLENDER_EXE → 仓库上层 Tools\\Blender-* → Program Files，
+    **不查 PATH**）→ 扩展版本不对就先 install-file → 用 --python 拉起自启脚本
+    （启用 bl_ext.user_default.blender_mcp_bridge 并 start_server(8765)）→ 轮询直到收到 hello，
+    返回 addon_version 与耗时。8765 上已有桥接时直接复用，不重复开 Blender。
+
+    **本工具不会关闭 Blender**：进程启动后即交还给用户。起不来（超时 / 进程退出 / 端口被占）
+    会报明确错误并附日志尾部，不会静默失败。
+    """
+    try:
+        result = await launch_blender(
+            CONFIG.host, CONFIG.bridge_port, __version__, timeout=float(timeout or 90.0)
+        )
+    except Exception as exc:  # noqa: BLE001 - 统一转成可读的工具错误
+        raise ToolError(f"OPEN_BLENDER_FAILED: {exc}") from exc
     return _dumps(result)
 
 

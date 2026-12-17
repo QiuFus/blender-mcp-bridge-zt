@@ -89,6 +89,12 @@ async def run_client() -> None:
                 "get_viewport_snapshot",
                 "get_pause_state",
                 "get_human_instructions",
+                "open_blender",
+                "create_primitive",
+                "delete_object",
+                "set_material_color",
+                "add_modifier",
+                "set_modifier_param",
             }
             check("tools_listed", expected <= names, f"missing={sorted(expected - names)}")
 

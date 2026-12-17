@@ -39,7 +39,7 @@ def scene_state() -> dict:
         "unit_scale": 1.0,
         "collections": [{"name": "Collection", "objects": 2}],
         "pause": pause_state(),
-        "addon_version": "0.2.0",
+        "addon_version": "0.3.0",
         "blender_version": "5.3.1",
     }
 
@@ -123,10 +123,157 @@ def code_result(params: dict) -> dict:
 
 OBJECTS = [
     {"name": "Camera", "type": "CAMERA", "location": [0, -5, 2], "dimensions": [0, 0, 0],
-     "hide_viewport": False, "hide_render": False, "visible": True},
+     "hide_viewport": False, "hide_render": False, "visible": True, "modifiers": []},
     {"name": "Cube", "type": "MESH", "location": [0, 0, 0], "dimensions": [2, 2, 2],
-     "hide_viewport": False, "hide_render": False, "visible": True},
+     "hide_viewport": False, "hide_render": False, "visible": True, "modifiers": []},
 ]
+
+PRIMITIVE_TYPES = ("cube", "sphere", "cylinder", "plane")
+MODIFIER_TYPES = ("SUBSURF", "MIRROR", "ARRAY")
+MODIFIER_KEYS = {
+    "SUBSURF": ("levels", "render_levels", "quality", "use_limit_surface"),
+    "MIRROR": ("use_axis", "use_bisect_axis", "merge_threshold", "use_clip"),
+    "ARRAY": ("count", "use_relative_offset", "relative_offset_displace",
+              "use_constant_offset", "constant_offset_displace"),
+}
+
+
+def paused() -> bool:
+    return PAUSE["phase"] in ("PAUSE_REQUESTED", "PAUSED")
+
+
+def rejected(op: str) -> dict:
+    PAUSE["writes_rejected"] += 1
+    PAUSE["last_write"] = {"op": op, "ok": False, "applied": False, "rejected": True}
+    return {"ok": False, "error": {"code": "AI_PAUSED",
+                                   "message": "用户已请求暂停：暂停期间不接受写操作"}}
+
+
+def find_object(name) -> dict | None:
+    return next((item for item in OBJECTS if item["name"] == name), None)
+
+
+def created_result(params: dict) -> dict:
+    if paused():
+        return rejected("create_primitive")
+    kind = str(params.get("type") or "").lower()
+    name = params.get("name")
+    if kind not in PRIMITIVE_TYPES:
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": f"type 不支持：{kind}"}}
+    if not name:
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "create_primitive 需要 name"}}
+    if find_object(name) is not None:
+        return {"ok": False, "error": {"code": "NAME_EXISTS", "message": f"场景里已经有 {name}"}}
+    scale = params.get("scale") or [1, 1, 1]
+    if any(abs(float(v)) < 1e-9 for v in scale):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "scale 不能为 0"}}
+    OBJECTS.append({"name": name, "type": "MESH", "location": params.get("location") or [0, 0, 0],
+                    "dimensions": [2, 2, 2], "hide_viewport": False, "hide_render": False,
+                    "visible": True, "modifiers": []})
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "create_primitive", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "object": name, "type": "MESH", "primitive": kind, "applied": True,
+        "rolled_back": False, "atomic": True,
+        "location": params.get("location") or [0, 0, 0],
+        "rotation_euler": params.get("rotation") or [0, 0, 0],
+        "scale": scale,
+        "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+    }}
+
+
+def deleted_result(params: dict) -> dict:
+    if paused():
+        return rejected("delete_object")
+    obj = find_object(params.get("name"))
+    if obj is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND",
+                                       "message": f"场景里没有名为 {params.get('name')} 的对象"}}
+    if obj["type"] in ("CAMERA", "LIGHT") and not params.get("force"):
+        return {"ok": False, "error": {"code": "REQUIRES_FORCE",
+                                        "message": f"{obj['name']} 是 {obj['type']}，需要 force=true"}}
+    OBJECTS.remove(obj)
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "delete_object", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "object": obj["name"], "type": obj["type"], "applied": True, "deleted": True,
+        "rolled_back": False, "atomic": True,
+        "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+    }}
+
+
+def material_result(params: dict) -> dict:
+    if paused():
+        return rejected("set_material_color")
+    obj = find_object(params.get("name"))
+    if obj is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": f"场景里没有 {params.get('name')}"}}
+    if obj["type"] != "MESH":
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": f"{obj['type']} 没有材质槽"}}
+    color = params.get("color")
+    if not isinstance(color, (list, tuple)) or len(color) not in (3, 4):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "color 必须是 3 或 4 个数字"}}
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "set_material_color", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "object": obj["name"], "material": params.get("material") or f"{obj['name']}_Material",
+        "created": True, "applied": True, "rolled_back": False, "atomic": True,
+        "before": {"diffuse_color": [0.8, 0.8, 0.8, 1.0]},
+        "after": {"diffuse_color": list(color) + ([1.0] if len(color) == 3 else [])},
+        "scene": {"changed": False, "before": "aaa", "after": "aaa"},
+    }}
+
+
+def modifier_result(params: dict) -> dict:
+    if paused():
+        return rejected("add_modifier")
+    obj = find_object(params.get("name"))
+    if obj is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": f"场景里没有 {params.get('name')}"}}
+    native = str(params.get("type") or "").upper()
+    if native not in MODIFIER_TYPES:
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": f"只支持 {list(MODIFIER_TYPES)}"}}
+    mod_name = params.get("modifier_name") or native.title()
+    if any(item["name"] == mod_name for item in obj["modifiers"]):
+        return {"ok": False, "error": {"code": "MODIFIER_EXISTS", "message": f"已有 {mod_name}"}}
+    obj["modifiers"].append({"name": mod_name, "type": native})
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "add_modifier", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "object": obj["name"], "modifier": mod_name, "type": native, "applied": True,
+        "rolled_back": False, "atomic": True, "params": {},
+        "scene": {"changed": False, "before": "aaa", "after": "aaa"},
+    }}
+
+
+def modifier_param_result(params: dict) -> dict:
+    if paused():
+        return rejected("set_modifier_param")
+    obj = find_object(params.get("name"))
+    if obj is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": f"场景里没有 {params.get('name')}"}}
+    mod = next((item for item in obj["modifiers"] if item["name"] == params.get("modifier")), None)
+    if mod is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND",
+                                        "message": f"没有名为 {params.get('modifier')} 的修改器"}}
+    raw = params.get("params")
+    if not isinstance(raw, dict) or not raw:
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "params 必须是非空对象"}}
+    allowed = MODIFIER_KEYS[mod["type"]]
+    unknown = [key for key in raw if key not in allowed]
+    if unknown:
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": f"{mod['type']} 不支持这些参数：{unknown}",
+                                        "supported": list(allowed)}}
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "set_modifier_param", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "object": obj["name"], "modifier": mod["name"], "type": mod["type"], "applied": True,
+        "rolled_back": False, "atomic": True, "before": {}, "after": raw,
+        "scene": {"changed": False, "before": "aaa", "after": "aaa"},
+    }}
 
 # --frame-bytes 设成大于 0 时，把帧填充到这个体量，用来压 StreamReader 的行上限。
 FRAME_PAYLOAD = TINY_JPEG
@@ -162,7 +309,7 @@ async def push_frames(writer: asyncio.StreamWriter) -> None:
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         writer.write(
-            json.dumps({"event": "hello", "addon": "blender_mcp_bridge", "version": "0.2.0",
+            json.dumps({"event": "hello", "addon": "blender_mcp_bridge", "version": "0.3.0",
                         "protocol": 1}).encode("utf-8") + b"\n"
         )
         await writer.drain()
@@ -192,6 +339,16 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 payload = {"id": request_id, **write_result(params)}
             elif op == "execute_code":
                 payload = {"id": request_id, **code_result(params)}
+            elif op == "create_primitive":
+                payload = {"id": request_id, **created_result(params)}
+            elif op == "delete_object":
+                payload = {"id": request_id, **deleted_result(params)}
+            elif op == "set_material_color":
+                payload = {"id": request_id, **material_result(params)}
+            elif op == "add_modifier":
+                payload = {"id": request_id, **modifier_result(params)}
+            elif op == "set_modifier_param":
+                payload = {"id": request_id, **modifier_param_result(params)}
             elif op == "get_scene_state":
                 payload = {"id": request_id, "ok": True, "result": scene_state()}
             elif op == "get_pause_state":

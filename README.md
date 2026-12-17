@@ -2,9 +2,11 @@
 
 给外部 AI Agent 用的 Blender 桥接：**边建模边看视口**，并且能随时**暂停交接**。
 
-当前进度：**阶段 1 与阶段 2 已完成** —— 场景查询、视口抓帧、低帧率实时推流、最小宿主页面，
-以及暂停交接（`RUNNING → PAUSE_REQUESTED → PAUSED`）、写操作门控 `AI_PAUSED`、
-结构化写 `set_object_transform`、单独的 `execute_blender_code` 开关。
+当前进度：**阶段 1 / 2 与 4A + 4B-min 已完成** —— 场景查询、视口抓帧、低帧率实时推流、最小宿主页面，
+暂停交接（`RUNNING → PAUSE_REQUESTED → PAUSED`）、写操作门控 `AI_PAUSED`、
+结构化写 `set_object_transform`、单独的 `execute_blender_code` 开关；
+阶段 4 先落了「一句话拉起 Blender」（`open_blender`）与四个建模工具
+（建几何体 / 删对象 / 材质颜色 / 修改器及其参数），4C 视口状态条还没做。
 阶段 3 方向已定：**不**做 MCP over HTTP。豆包客户端的「新建自定义连接器」支持 STDIO 直接拉起本地进程，
 所以本项目的定位就是 **本地 stdio MCP + 宿主页面观察**，连接器怎么填见 [`CONNECTOR.md`](CONNECTOR.md)。
 `get_human_changes` 尚未实现。
@@ -21,7 +23,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.2.1**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.3.0**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -64,7 +66,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.2.1.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.3.0.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -114,7 +116,29 @@ python -m venv .venv
 | `get_pause_state` | 查询暂停相位、在飞的写操作数、最近一次写的结果 | 只读 |
 | `get_human_instructions` | 取走宿主页面输入的补充指令 | 只读 |
 | `set_object_transform` | 改一个对象的 location / rotation_euler / scale | 写（结构化，原子） |
+| `create_primitive` | 建 cube / sphere / cylinder / plane，重名报 `NAME_EXISTS` | 写（结构化，原子） |
+| `delete_object` | 按名字删；相机/灯光要 `force=true` | 写（结构化，原子） |
+| `set_material_color` | 建/改材质并设 `diffuse_color`（Solid 模式看的就是它） | 写（结构化，原子） |
+| `add_modifier` | 加修改器：subsurf / mirror / array，可带初始参数 | 写（结构化，原子） |
+| `set_modifier_param` | 改修改器参数，键名用 Blender 原生名 | 写（结构化，原子） |
 | `execute_blender_code` | 执行任意 Python，**默认关闭** | 写（高风险） |
+| `open_blender` | 没桥接就拉起本机 Blender（自动装扩展、启用、`start_server`）并等 hello；已有就复用。**不会关闭 Blender** | 本地进程 |
+
+## 建模工具怎么用
+
+四个建模工具都走同一套规矩：**暂停期间拒绝（`AI_PAUSED`）、不设超时、先校验再落地、失败还原、
+结果里带 `scene.changed`**。几个刻意的选择：
+
+- `create_primitive` 重名**报错**，不静默改成 `Cube.001` —— 后面按名字找对象时会找不到，比报错难查。
+- `delete_object` 删相机/灯光要显式 `force=true`：删掉相机，抓帧和渲染就直接废了。
+- `set_material_color` 写的是 `material.diffuse_color`（Solid 模式视口颜色），
+  **不是**节点里的 Base Color；只改节点在 Solid 下什么都看不见。
+- `add_modifier` / `set_modifier_param` 只开放细分（`SUBSURF`）、镜像（`MIRROR`）、阵列（`ARRAY`）
+  的常用属性，键名就是 Blender 原生名（`levels`、`count`、`use_axis`…），不认识的键直接报错并列出可用项。
+
+`open_blender` 的探测顺序：`BLENDER_EXE` → 仓库上层 `Tools\Blender-*\blender.exe`（本项目惯例，
+不装 Program Files）→ `Program Files\Blender Foundation\Blender*`。**不走 PATH**。
+8765 上已经在跑桥接（能收到 hello）就直接复用；端口被别的程序占着会立刻报错，不会白等 90 秒。
 
 ## 暂停与原子性
 
@@ -159,11 +183,14 @@ python -m venv .venv
 `bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟是手动 pump 的，
 覆盖不到 timers 这一层）。
 
-`check.ps1` 依次校验 11 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
-暂停状态机 + 写操作，26 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，不需要 Blender，
-16 项断言）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio 行上限把读循环打死）、
-宿主页面 SSE 结构、相位馈值、中文名 stdio 往返（cp936 环境下横幅必须报 UTF-8）。
-全部通过才返回 0。
+`check.ps1` 依次校验 13 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
+暂停状态机 + 写操作 + 四个建模工具，38 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，
+不需要 Blender，16 项断言）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio
+行上限把读循环打死）、宿主页面 SSE 结构、相位馈值、中文名 stdio 往返（cp936 环境下横幅必须报 UTF-8）、
+建模工具协议与错误分支、`open_blender` 复用与端口占用。全部通过才返回 0。
+
+真机启动那条（`open_blender` 真的拉起 Blender 并抓一张图）不进自检——它要弹窗：
+`.venv\Scripts\python.exe tests\e2e_phase4.py`，产物落在工作区 `acceptance\`。
 
 > **`check.ps1` 全绿 ≠ 机器上装的是新版。** 自检断言的是仓库里五处版本号互相一致、代码跑得通；
 > 它没有活着的 Blender，查不到已安装的那份扩展副本。装完新版请按上面的「如何确认版本」再看一眼两端。
@@ -196,9 +223,12 @@ TCP，一行一条 JSON：
 服务端主动推的帧是 `{"event": "frame", "seq": 12, "data": {...}, "pause": {...}}`。
 错误码目前有 `BAD_REQUEST` / `UNKNOWN_OP` / `NOT_FOUND` / `NO_VIEWPORT` / `CAPTURE_FAILED` /
 `TIMEOUT` / `TOO_LARGE` / `INTERNAL`，阶段 2 增加 `AI_PAUSED` / `NEED_SCENE_SYNC` /
-`EXECUTE_CODE_DISABLED` / `WRITE_FAILED` / `EXECUTE_FAILED`。
+`EXECUTE_CODE_DISABLED` / `WRITE_FAILED` / `EXECUTE_FAILED`，阶段 4 增加 `NAME_EXISTS` /
+`REQUIRES_FORCE` / `MODIFIER_EXISTS`。
 
-写操作只有 `set_object_transform` 与 `execute_code` 两个，且：
+写操作有 `set_object_transform`、`execute_code`，以及四个建模工具底下这五个 op
+（`create_primitive` / `delete_object` / `set_material_color` / `add_modifier` /
+`set_modifier_param`），且：
 
 - 暂停期间直接拒（`AI_PAUSED`），**不排队等着恢复**；
 - 不设请求超时，服务端不会中途放弃；
@@ -209,8 +239,12 @@ TCP，一行一条 JSON：
 
 - ~~阶段 2：暂停状态机（`RUNNING → PAUSE_REQUESTED → PAUSED`）、写操作门控 `AI_PAUSED`、
   `execute_blender_code`~~ 已完成
+- ~~阶段 4A：`open_blender`（探测 → 装扩展 → 启用 → 起桥接 → 等 hello，已有则复用，不自动关 Blender）~~
+  已完成
+- ~~阶段 4B-min：`create_primitive` / `delete_object` / `set_material_color` /
+  `add_modifier` / `set_modifier_param`~~ 已完成
 - 阶段 3：人工修改同步 `get_human_changes`、恢复后强制 `scene_sync`
-- 阶段 4：视口内状态条（IDLE / RUNNING / PAUSED）与一键暂停
+- 阶段 4C：视口内状态条（IDLE / RUNNING / PAUSED）与一键暂停
 
 ## 许可
 

@@ -137,7 +137,7 @@ function Resolve-Python([string]$explicit) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '1/11 文件齐备'
+Write-Step '1/13 文件齐备'
 $required = @(
     'blender_mcp_bridge\blender_manifest.toml',
     'blender_mcp_bridge\__init__.py',
@@ -152,7 +152,7 @@ if ($missing.Count -eq 0) { Write-Pass "核心文件齐全（$($required.Count) 
 else { Write-Fail "缺少文件：$($missing -join ', ')" }
 
 # ---------------------------------------------------------------------------
-Write-Step '2/11 定位 Blender'
+Write-Step '2/13 定位 Blender'
 $resolved = Resolve-Blender $Blender
 if ($resolved.Error) {
     $Blender = ''  # 清空，后面的步骤统一跳过，避免拿无效路径去调用
@@ -168,7 +168,7 @@ if ($resolved.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '3/11 扩展 manifest 校验'
+Write-Step '3/13 扩展 manifest 校验'
 if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
     $output = Invoke-Capture $Blender @('--command', 'extension', 'validate', $ExtDir)
     if ($output -match 'Success parsing TOML') { Write-Pass 'manifest 合法' }
@@ -201,7 +201,7 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '4/11 代码可编译'
+Write-Step '4/13 代码可编译'
 $resolvedPy = Resolve-Python $Python
 $Py = ''
 if ($resolvedPy.Error) {
@@ -214,7 +214,7 @@ if ($resolvedPy.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '5/11 Blender 后台协议冒烟'
+Write-Step '5/13 Blender 后台协议冒烟'
 if ($Blender) {
     $smoke = Join-Path $Tests 'smoke_bridge.py'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $smoke)
@@ -230,7 +230,7 @@ if ($Blender) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '6/11 MCP 工具冒烟（对着假桥接，不需要 Blender）'
+Write-Step '6/13 MCP 工具冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $probe = Invoke-Capture $Py @('-c', 'import mcp')
     if ($LASTEXITCODE -ne 0) {
@@ -252,7 +252,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '7/11 暂停门控冒烟（对着假桥接，不需要 Blender）'
+Write-Step '7/13 暂停门控冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $pauseSmoke = Join-Path $Tests 'mcp_pause_smoke.py'
     $output = Invoke-Capture $Py @($pauseSmoke)
@@ -268,7 +268,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '8/11 大帧回归（BridgeClient 真实路径）'
+Write-Step '8/13 大帧回归（BridgeClient 真实路径）'
 if ($Py) {
     $frameTest = Join-Path $Tests 'client_frame_test.py'
     $output = Invoke-Capture $Py @($frameTest)
@@ -284,7 +284,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '9/11 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
+Write-Step '9/13 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $sseTest = Join-Path $Tests 'host_sse_test.py'
     $output = Invoke-Capture $Py @($sseTest)
@@ -300,7 +300,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '10/11 相位馈值（新起 server 首调 bridge_status）'
+Write-Step '10/13 相位馈值（新起 server 首调 bridge_status）'
 if ($Py) {
     $gateTest = Join-Path $Tests 'gate_parity_test.py'
     $output = Invoke-Capture $Py @($gateTest)
@@ -316,7 +316,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '11/11 中文名 stdio 往返（cp936 环境，不需要 Blender）'
+Write-Step '11/13 中文名 stdio 往返（cp936 环境，不需要 Blender）'
 if ($Py) {
     $utf8Test = Join-Path $Tests 'utf8_stdio_test.py'
     $output = Invoke-Capture $Py @($utf8Test)
@@ -326,6 +326,38 @@ if ($Py) {
     } else {
         Write-Fail '中文名往返坏了（stdin/stdout 可能还在 cp936）'
         Show-Tail $output 25
+    }
+} else {
+    Write-Skip '跳过：没有可用的 Python'
+}
+
+# ---------------------------------------------------------------------------
+Write-Step '12/13 建模工具协议与错误分支（真 server + 假桥接，不需要 Blender）'
+if ($Py) {
+    $modelingTest = Join-Path $Tests 'modeling_tools_test.py'
+    $output = Invoke-Capture $Py @($modelingTest)
+    if ($output -match 'MODELING OK') {
+        $passed = ([regex]::Matches($output, '\[ok\]')).Count
+        Write-Pass "create/delete/material/modifier 全通（$passed 项断言：重名、删相机要 force、未知参数都被拦住）"
+    } else {
+        Write-Fail '建模工具协议或错误分支不对'
+        Show-Tail $output 30
+    }
+} else {
+    Write-Skip '跳过：没有可用的 Python'
+}
+
+# ---------------------------------------------------------------------------
+Write-Step '13/13 open_blender 复用与端口占用（不需要 Blender）'
+if ($Py) {
+    $openTest = Join-Path $Tests 'open_blender_test.py'
+    $output = Invoke-Capture $Py @($openTest)
+    if ($output -match 'OPEN OK') {
+        $passed = ([regex]::Matches($output, '\[ok\]')).Count
+        Write-Pass "探测路径 + 已有桥接复用 + 端口被占明确报错（$passed 项断言）"
+    } else {
+        Write-Fail 'open_blender 的复用/端口判断不对'
+        Show-Tail $output 30
     }
 } else {
     Write-Skip '跳过：没有可用的 Python'

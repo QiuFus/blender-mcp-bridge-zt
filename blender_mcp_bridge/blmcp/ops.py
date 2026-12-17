@@ -15,7 +15,7 @@ import bpy
 
 from . import capture, fingerprint, protocol, state
 
-ADDON_VERSION = "0.2.1"
+ADDON_VERSION = "0.3.0"
 
 
 def _scene():
@@ -244,6 +244,455 @@ def op_set_object_transform(params: dict) -> dict:
     }
 
 
+# ---- 建模写操作（阶段 4）------------------------------------------------
+# 这些 op 全部登记在 protocol.WRITE_OPS 里：暂停期间被拒、不设超时、进主线程队列。
+# 每个都是「先全量校验 → 再落地 → 失败按旧值/新对象还原 → 指纹验收」，不留半截。
+
+PRIMITIVES = ("cube", "sphere", "cylinder", "plane")
+
+MODIFIER_TYPES = {
+    "subsurf": "SUBSURF",
+    "subdivision": "SUBSURF",
+    "mirror": "MIRROR",
+    "array": "ARRAY",
+}
+
+# 只开放这三个修改器里真正常用的原生属性名，键名就是 Blender 的 property 名。
+MODIFIER_PARAMS: dict[str, dict[str, str]] = {
+    "SUBSURF": {
+        "levels": "int",
+        "render_levels": "int",
+        "quality": "int",
+        "use_limit_surface": "bool",
+    },
+    "MIRROR": {
+        "use_axis": "vec3bool",
+        "use_bisect_axis": "vec3bool",
+        "merge_threshold": "float",
+        "use_clip": "bool",
+    },
+    "ARRAY": {
+        "count": "int",
+        "use_relative_offset": "bool",
+        "relative_offset_displace": "vec3",
+        "use_constant_offset": "bool",
+        "constant_offset_displace": "vec3",
+    },
+}
+
+
+def _require_object(params: dict, op: str):
+    name = params.get("name")
+    if not name:
+        raise protocol.BridgeError("BAD_REQUEST", f"{op} 需要 name 参数")
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        raise protocol.BridgeError("NOT_FOUND", f"场景里没有名为 {name} 的对象")
+    return obj
+
+
+def _remove_object_quietly(obj) -> bool:
+    """删对象连同它的 mesh 数据块，保证失败回滚后场景里不留孤儿数据。"""
+    try:
+        mesh = obj.data if obj.type == "MESH" else None
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if mesh is not None and getattr(mesh, "users", 0) == 0:
+            bpy.data.meshes.remove(mesh)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _build_primitive_mesh(kind: str, name: str):
+    """用 bmesh 建几何体，**不走 bpy.ops**。
+
+    实测：`bpy.ops.mesh.primitive_*_add` 在后台模式（`blender -b`）里会卡住不返回，
+    自检第 5 步因此在 create_primitive 上 20 秒超时。bmesh 是纯数据操作，
+    没有算子上下文依赖，GUI 与后台两种模式行为一致。
+    """
+    import bmesh
+
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    try:
+        if kind == "cube":
+            bmesh.ops.create_cube(bm, size=2.0)
+        elif kind == "sphere":
+            bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=1.0)
+        elif kind == "cylinder":
+            bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=32,
+                                 radius1=1.0, radius2=1.0, depth=2.0)
+        elif kind == "plane":
+            bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=1.0)
+        else:  # 理论上到不了，PRIMITIVES 已经校验过
+            raise ValueError(f"未知几何体：{kind}")
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.validate()
+    return mesh
+
+
+def op_create_primitive(params: dict) -> dict:
+    """新建一个基础几何体。重名直接拒绝 —— Blender 会悄悄改名成 `.001`，那比报错更难查。
+
+    原子性：类型/名字/参数全部校验完才动手；建出来之后任何一步失败都把新对象删掉。
+    """
+    kind = str(params.get("type") or "").lower()
+    if kind not in PRIMITIVES:
+        raise protocol.BridgeError(
+            "BAD_REQUEST",
+            f"type 必须是 {list(PRIMITIVES)} 之一，收到 {params.get('type')!r}",
+        )
+    name = params.get("name")
+    if not name:
+        raise protocol.BridgeError("BAD_REQUEST", "create_primitive 需要 name 参数")
+    existing = bpy.data.objects.get(name)
+    if existing is not None:
+        raise protocol.BridgeError(
+            "NAME_EXISTS",
+            f"场景里已经有名为 {name} 的对象（{existing.type}），换个名字或先删掉它",
+            name=name,
+            existing_type=existing.type,
+        )
+
+    location = _read_triplet(params, "location") or (0.0, 0.0, 0.0)
+    rotation = _read_triplet(params, "rotation")
+    if rotation is None:
+        rotation = _read_triplet(params, "rotation_euler") or (0.0, 0.0, 0.0)
+    scale = _read_triplet(params, "scale") or (1.0, 1.0, 1.0)
+    if any(abs(v) < 1e-9 for v in scale):
+        raise protocol.BridgeError("BAD_REQUEST", "scale 的任一分量不能为 0，否则物体被压成零厚度")
+
+    before_fp = fingerprint.scene_fingerprint()
+    obj = None
+    try:
+        mesh = _build_primitive_mesh(kind, name)
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        obj.location = location
+        obj.rotation_euler = rotation
+        obj.scale = scale
+        if obj.name != name:
+            raise protocol.BridgeError(
+                "NAME_EXISTS",
+                f"名字 {name} 被占用（Blender 自动改名成 {obj.name}），已撤销本次创建",
+                name=name,
+            )
+        view_layer = bpy.context.view_layer
+        if view_layer is not None:
+            view_layer.objects.active = obj
+            obj.select_set(True)
+        _refresh_view()
+    except BaseException as exc:  # noqa: BLE001 - 包括 BridgeError 与 bmesh 抛错
+        restored = _remove_object_quietly(obj) if obj is not None else True
+        code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
+        message = exc.message if isinstance(exc, protocol.BridgeError) else f"{type(exc).__name__}: {exc}"
+        _fail_write(code, message, before_fp, restored, object=obj.name if obj else name)
+
+    state.set_last_agent_object(obj.name)
+    return {
+        "object": obj.name,
+        "type": obj.type,
+        "primitive": kind,
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        "location": _vec(obj.location),
+        "rotation_euler": _vec(obj.rotation_euler),
+        "scale": _vec(obj.scale),
+        "dimensions": _vec(obj.dimensions),
+        "vertices": len(obj.data.vertices) if getattr(obj, "data", None) else 0,
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
+def _fail_write(code: str, message: str, before_fp: dict, restored: bool, **extra: Any):
+    """写失败时统一出口：带回「这次到底改了没有」的证据，不靠调用方猜。"""
+    _refresh_view()
+    scene = fingerprint.diff(before_fp, fingerprint.scene_fingerprint())
+    if scene.get("changed") is False:
+        restored = True  # 指纹说了算：场景确实回到调用前
+    raise protocol.BridgeError(
+        code,
+        message,
+        applied=False,
+        rolled_back=bool(restored),
+        atomic=bool(restored),
+        scene=scene,
+        **extra,
+    )
+
+
+def op_delete_object(params: dict) -> dict:
+    """按名字删对象。相机与灯光是「看不见但一切依赖它」的东西，删它们必须显式 force=true。"""
+    obj = _require_object(params, "delete_object")
+    force = bool(params.get("force"))
+    if obj.type in ("CAMERA", "LIGHT") and not force:
+        raise protocol.BridgeError(
+            "REQUIRES_FORCE",
+            f"{obj.name} 是 {obj.type}，删掉可能让渲染/抓帧直接失效；确认要删请传 force=true",
+            name=obj.name,
+            type=obj.type,
+        )
+
+    before_fp = fingerprint.scene_fingerprint()
+    info = {"object": obj.name, "type": obj.type}
+    try:
+        bpy.data.objects.remove(obj, do_unlink=True)
+        _refresh_view()
+    except Exception as exc:  # noqa: BLE001
+        _fail_write("WRITE_FAILED", f"{type(exc).__name__}: {exc}", before_fp, False, **info)
+
+    state.set_last_agent_object(info["object"])
+    return {
+        **info,
+        "applied": True,
+        "deleted": True,
+        "rolled_back": False,
+        "atomic": True,
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
+def _read_color(raw: Any) -> tuple[float, float, float, float]:
+    if not isinstance(raw, (list, tuple)) or len(raw) not in (3, 4):
+        raise protocol.BridgeError("BAD_REQUEST", "color 必须是 [r, g, b] 或 [r, g, b, a]")
+    try:
+        values = [float(v) for v in raw]
+    except (TypeError, ValueError) as exc:
+        raise protocol.BridgeError("BAD_REQUEST", f"color 里有非数字：{exc}") from exc
+    if len(values) == 3:
+        values.append(1.0)
+    if any(v < 0.0 or v > 1.0 for v in values):
+        raise protocol.BridgeError("BAD_REQUEST", "color 分量必须在 0..1 之间")
+    return (values[0], values[1], values[2], values[3])
+
+
+def op_set_material_color(params: dict) -> dict:
+    """给对象建/改材质并设 `diffuse_color`。
+
+    注意：Solid 模式视口显示颜色读的是 `material.diffuse_color`，**不是**节点里的
+    Base Color。只改节点颜色在 Solid 模式下看不到任何变化（这个坑踩过）。
+    """
+    obj = _require_object(params, "set_material_color")
+    data = getattr(obj, "data", None)
+    if data is None or not hasattr(data, "materials"):
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"{obj.name}（{obj.type}）没有材质槽，改不了颜色", name=obj.name
+        )
+    color = _read_color(params.get("color"))
+    wanted_name = params.get("material")
+
+    before_fp = fingerprint.scene_fingerprint()
+    slot = next((slot.material for slot in obj.material_slots if slot.material), None)
+    created = False
+    material = slot
+    if material is None:
+        material = bpy.data.materials.new(wanted_name or f"{obj.name}_Material")
+        obj.data.materials.append(material)
+        created = True
+    old_color = tuple(float(v) for v in material.diffuse_color)
+    old_name = material.name
+    try:
+        material.diffuse_color = color
+        if wanted_name and material.name != wanted_name:
+            material.name = wanted_name  # 允许重命名；重名时 Blender 会自动加后缀，不视为失败
+        _refresh_view()
+    except Exception as exc:  # noqa: BLE001
+        restored = True
+        try:
+            material.diffuse_color = old_color
+            material.name = old_name
+            if created:
+                for index, existing_slot in enumerate(obj.material_slots):
+                    if existing_slot.material == material:
+                        obj.data.materials.pop(index=index)
+                        break
+                bpy.data.materials.remove(material)
+        except Exception:  # noqa: BLE001
+            restored = False
+        _fail_write("WRITE_FAILED", f"{type(exc).__name__}: {exc}", before_fp, restored, object=obj.name)
+
+    state.set_last_agent_object(obj.name)
+    return {
+        "object": obj.name,
+        "material": material.name,
+        "created": created,
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        "before": {"diffuse_color": list(old_color)},
+        "after": {"diffuse_color": [round(v, 6) for v in material.diffuse_color]},
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
+def _resolve_modifier_type(raw: Any) -> str:
+    key = str(raw or "").lower()
+    native = MODIFIER_TYPES.get(key, key.upper())
+    if native not in MODIFIER_PARAMS:
+        raise protocol.BridgeError(
+            "BAD_REQUEST",
+            f"只支持 {sorted(MODIFIER_PARAMS)}（细分/镜像/阵列），收到 {raw!r}",
+        )
+    return native
+
+
+def _modifier_params_snapshot(mod) -> dict:
+    """把该类型开放的那几个原生属性读出来，方便调用方知道当前值。"""
+    result = {}
+    for key in MODIFIER_PARAMS.get(mod.type, {}):
+        try:
+            value = getattr(mod, key)
+        except AttributeError:
+            continue
+        if hasattr(value, "__len__") and not isinstance(value, str):
+            result[key] = [bool(v) if isinstance(v, bool) else round(float(v), 6) for v in value]
+        elif isinstance(value, bool):
+            result[key] = value
+        else:
+            result[key] = round(float(value), 6) if isinstance(value, float) else value
+    return result
+
+
+def op_add_modifier(params: dict) -> dict:
+    """给对象加一个修改器（细分 / 镜像 / 阵列），可选给一组初始参数。"""
+    obj = _require_object(params, "add_modifier")
+    if obj.type != "MESH":
+        raise protocol.BridgeError("BAD_REQUEST", f"{obj.name} 是 {obj.type}，只有 MESH 能加这些修改器")
+    native = _resolve_modifier_type(params.get("type"))
+    modifier_name = params.get("modifier_name") or native.title()
+    for mod in obj.modifiers:
+        if mod.name == modifier_name:
+            raise protocol.BridgeError(
+                "MODIFIER_EXISTS", f"{obj.name} 上已经有名为 {modifier_name} 的修改器，换个名字"
+            )
+    initial = params.get("params") or {}
+    if not isinstance(initial, dict):
+        raise protocol.BridgeError("BAD_REQUEST", "params 必须是对象（键用 Blender 原生属性名）")
+
+    before_fp = fingerprint.scene_fingerprint()
+    mod = None
+    try:
+        mod = obj.modifiers.new(name=modifier_name, type=native)
+        if mod is None:
+            raise RuntimeError("modifiers.new 没有返回修改器")
+        if initial:
+            _apply_modifier_params(mod, initial)
+        _refresh_view()
+    except BaseException as exc:  # noqa: BLE001
+        restored = True
+        if mod is not None:
+            try:
+                obj.modifiers.remove(mod)
+            except Exception:  # noqa: BLE001
+                restored = False
+        code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
+        message = exc.message if isinstance(exc, protocol.BridgeError) else f"{type(exc).__name__}: {exc}"
+        _fail_write(code, message, before_fp, restored, object=obj.name)
+
+    state.set_last_agent_object(obj.name)
+    return {
+        "object": obj.name,
+        "modifier": mod.name,
+        "type": mod.type,
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        "params": _modifier_params_snapshot(mod),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
+def _cast_param(key: str, kind: str, raw: Any):
+    if kind == "bool":
+        return bool(raw)
+    if kind == "int":
+        return int(raw)
+    if kind == "float":
+        return float(raw)
+    if kind in ("vec3", "vec3bool"):
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+            raise protocol.BridgeError("BAD_REQUEST", f"{key} 必须是 3 个元素的数组")
+        if kind == "vec3":
+            return tuple(float(v) for v in raw)
+        return tuple(bool(v) for v in raw)
+    raise protocol.BridgeError("BAD_REQUEST", f"内部错误：未知参数类型 {kind}")
+
+
+def _apply_modifier_params(mod, params: dict) -> dict:
+    """按原生属性名写值；返回旧值，供失败时还原。未知键直接拒绝，不做猜测。"""
+    specs = MODIFIER_PARAMS.get(mod.type)
+    if specs is None:
+        raise protocol.BridgeError("BAD_REQUEST", f"{mod.type} 不支持参数设置")
+    unknown = [key for key in params if key not in specs]
+    if unknown:
+        raise protocol.BridgeError(
+            "BAD_REQUEST",
+            f"{mod.type} 不支持这些参数：{unknown}；可用：{sorted(specs)}",
+            supported=sorted(specs),
+        )
+    before = {}
+    for key, raw in params.items():
+        kind = specs[key]
+        value = _cast_param(key, kind, raw)
+        current = getattr(mod, key)
+        before[key] = (
+            [bool(v) if isinstance(v, bool) else float(v) for v in current]
+            if hasattr(current, "__len__") and not isinstance(current, str)
+            else current
+        )
+        setattr(mod, key, value)
+    return before
+
+
+def op_set_modifier_param(params: dict) -> dict:
+    """改修改器参数。键名用 Blender 原生名（如 `levels` / `count` / `use_axis`）。"""
+    obj = _require_object(params, "set_modifier_param")
+    modifier_name = params.get("modifier")
+    if not modifier_name:
+        raise protocol.BridgeError("BAD_REQUEST", "set_modifier_param 需要 modifier（修改器名）")
+    mod = next((item for item in obj.modifiers if item.name == modifier_name), None)
+    if mod is None:
+        existing = [item.name for item in obj.modifiers]
+        raise protocol.BridgeError(
+            "NOT_FOUND", f"{obj.name} 上没有名为 {modifier_name} 的修改器（现有：{existing}）"
+        )
+    raw_params = params.get("params")
+    if not isinstance(raw_params, dict) or not raw_params:
+        raise protocol.BridgeError("BAD_REQUEST", "params 必须是非空对象（键用 Blender 原生属性名）")
+
+    before_fp = fingerprint.scene_fingerprint()
+    before = {}
+    try:
+        before = _apply_modifier_params(mod, raw_params)
+        _refresh_view()
+    except BaseException as exc:  # noqa: BLE001
+        restored = True
+        for key, value in before.items():
+            try:
+                setattr(mod, key, value)
+            except Exception:  # noqa: BLE001
+                restored = False
+        code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
+        message = exc.message if isinstance(exc, protocol.BridgeError) else f"{type(exc).__name__}: {exc}"
+        _fail_write(code, message, before_fp, restored, object=obj.name, modifier=mod.name)
+
+    state.set_last_agent_object(obj.name)
+    return {
+        "object": obj.name,
+        "modifier": mod.name,
+        "type": mod.type,
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        "before": before,
+        "after": _modifier_params_snapshot(mod),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
 def _undo_push() -> bool:
     try:
         bpy.ops.ed.undo_push(message="blmcp execute_code")
@@ -357,4 +806,9 @@ OPS: dict[str, Callable[[dict], Any]] = {
     protocol.OP_GET_PAUSE_STATE: op_get_pause_state,
     protocol.OP_SET_OBJECT_TRANSFORM: op_set_object_transform,
     protocol.OP_EXECUTE_CODE: op_execute_code,
+    protocol.OP_CREATE_PRIMITIVE: op_create_primitive,
+    protocol.OP_DELETE_OBJECT: op_delete_object,
+    protocol.OP_SET_MATERIAL_COLOR: op_set_material_color,
+    protocol.OP_ADD_MODIFIER: op_add_modifier,
+    protocol.OP_SET_MODIFIER_PARAM: op_set_modifier_param,
 }

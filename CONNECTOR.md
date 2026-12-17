@@ -21,6 +21,11 @@
 - `--web-port 8766`：宿主页面端口。**不要**加 `--no-web`，否则浏览器看不到实时视口。
 - **不要**加 `--allow-execute-code`，那会打开执行任意 Python 的开关，默认关着是有意的。
 
+> `0.3.0` 起新增了 `open_blender` 工具，**连接器不需要为此加任何参数**：它用的是上面这几个参数
+> 推导出的端口（`--bridge-port`）和本机探测到的 blender.exe。想指定某个 Blender，设环境变量
+> `BLENDER_EXE` 即可（不设就依次找仓库上层 `Tools\Blender-*` 与 Program Files）。
+> 它只会把 Blender 叫起来，**不会替你关掉**。
+
 > venv 的位置注意：它在 `mcp_server\` 下面（`mcp_server\.venv\Scripts\python.exe`），
 > 不在仓库根目录。写 `.\venv\...` 会报「找不到文件」。
 
@@ -39,7 +44,7 @@
    能看到这份返回，就说明 stdio 握手和工具调用这条路是通的。
 2. **桥接通不通**：打开 Blender，3D 视图按 `N` → 侧栏 **MCP Bridge** → 点「启动桥接」。
    再调一次 `bridge_status`，`connected` 应变成 `true`，`addon.version` 与 `server_info.version`
-   都是当前版本（`0.2.1`）。两边不一致 = 装的不是新版，去 `编辑 > 偏好设置 > 扩展` 核对。
+   都是当前版本（`0.3.0`）。两边不一致 = 装的不是新版，去 `编辑 > 偏好设置 > 扩展` 核对。
 3. **中文不乱码**：让 Agent 建一个中文名物体（例如「顽皮少年」），再 `list_objects` 读回来，
    名字要逐字等于「顽皮少年」。看到 `??`、`��`、`\u` 转义，就是编码没对上——
    检查参数里有没有 `-X utf8`，环境变量里有没有把 `PYTHONIOENCODING` 设成 cp936。

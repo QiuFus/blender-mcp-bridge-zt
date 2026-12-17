@@ -54,7 +54,8 @@
 
 - 8765：插件侧桥接（只绑 127.0.0.1）
 - 8766：宿主页面（只绑 127.0.0.1）
-- 自检占用 8791 / 8792 / 8793 / 8794 / 8795 / 8796 / 8798 / 8799 / 8801，正常使用不会冲突
+- 自检占用 8791 / 8792 / 8793 / 8794 / 8795 / 8796 / 8797 / 8798 / 8799 / 8801，正常使用不会冲突
+  （8797 建模工具、8798 中文往返、8796 open_blender；各自「默认优先、占用则顺延」）
 - `--web-port` 早先静默失效（永远监听 8766），已修：`main()` 里回填 `HOST_WEB.port`。
   自检第 9 步用 8795 起宿主页面，端口若又被忽略会立刻连不上而 FAIL
 
@@ -83,6 +84,24 @@
   `sys.stdout.encoding` 打印出来是 `gbk`。
 - `tests/utf8_stdio_test.py` 起 server 时**必须留一个空的 stdin 管道**。管道立刻 EOF，进程起来
   就退，横幅照打但端口没在听，后面连接会像是「端口不通」。
+
+## 建模写操作（阶段 4 踩的）
+
+- **`material.diffuse_color` 才是 Solid 模式的视口颜色**，节点里的 Base Color 只管渲染。
+  只改节点颜色，Solid 模式下看着「什么都没变」——阶段 4 的 `set_material_color` 因此只写前者。
+  实测落值：`(0.9, 0.45, 0.1)` 写进去读回来是 `[0.9, 0.45, 0.1, 1.0]`，视觉上橙色可见。
+- **重名必须报错，不能让 Blender 自己加后缀**：`obj.name = "Cube"` 在已有 `Cube` 时会静默变成
+  `Cube.001`，之后按名字找不到对象，比报错难查得多。`op_create_primitive` 先查 `bpy.data.objects`，
+  赋值后再比对 `obj.name`，不一致就删掉新对象并报 `NAME_EXISTS`。
+- **修改器的默认名是 `type.title()`**（`SUBSURF` → `Subsurf`）。测试里按名字取修改器时要按这个写，
+  别写成 `SUBSURF`。
+- 修改器参数只开放白名单（`MODIFIER_PARAMS`），未知键直接 `BAD_REQUEST` 并回 `supported` 列表；
+  比「静默忽略」好排查得多。向量属性（`use_axis` 等）直接 `setattr(mod, key, tuple)` 就行。
+- **Blender 5.x 的 `blender.exe` 可能是启动器**：`subprocess.Popen` 拿到的 pid 会在真正窗口出现前退出，
+  `taskkill /PID <pid>` 会报 "There is no running instance"。要关实例按**端口占用者**找 pid
+  （`netstat -ano | findstr :8765`），别只信记录下来的 pid。
+- `extension install-file` 的输出最后一行常是 `[blender_mcp_bridge] 已注销`（因为命令会加载一次扩展再退出），
+  不是安装结果；取结果要挑含 `install` 的那行。
 
 ## check.ps1 的两条硬约束
 
