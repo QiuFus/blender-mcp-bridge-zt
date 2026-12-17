@@ -2,7 +2,8 @@
 .SYNOPSIS
     Blender MCP Bridge 无人值守自检。
 .DESCRIPTION
-    依次检查：文件齐备 → 定位 Blender → manifest → 代码可编译 → Blender 后台协议冒烟 → MCP 工具冒烟。
+    依次检查：文件齐备 → 定位 Blender → manifest → 代码可编译 → Blender 后台协议冒烟
+    → MCP 工具冒烟 → 暂停门控 → 大帧回归 → 宿主页面 SSE 结构 → bridge_status 相位馈值。
     加 -Gui 额外跑一次 GUI 抓帧验证（会短暂弹出 Blender 窗口）。
     全部通过返回 0，任一失败返回 1。
 
@@ -136,7 +137,7 @@ function Resolve-Python([string]$explicit) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '1/8 文件齐备'
+Write-Step '1/10 文件齐备'
 $required = @(
     'blender_mcp_bridge\blender_manifest.toml',
     'blender_mcp_bridge\__init__.py',
@@ -151,7 +152,7 @@ if ($missing.Count -eq 0) { Write-Pass "核心文件齐全（$($required.Count) 
 else { Write-Fail "缺少文件：$($missing -join ', ')" }
 
 # ---------------------------------------------------------------------------
-Write-Step '2/8 定位 Blender'
+Write-Step '2/10 定位 Blender'
 $resolved = Resolve-Blender $Blender
 if ($resolved.Error) {
     $Blender = ''  # 清空，后面的步骤统一跳过，避免拿无效路径去调用
@@ -167,7 +168,7 @@ if ($resolved.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '3/8 扩展 manifest 校验'
+Write-Step '3/10 扩展 manifest 校验'
 if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
     $output = Invoke-Capture $Blender @('--command', 'extension', 'validate', $ExtDir)
     if ($output -match 'Success parsing TOML') { Write-Pass 'manifest 合法' }
@@ -200,7 +201,7 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '4/8 代码可编译'
+Write-Step '4/10 代码可编译'
 $resolvedPy = Resolve-Python $Python
 $Py = ''
 if ($resolvedPy.Error) {
@@ -213,7 +214,7 @@ if ($resolvedPy.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '5/8 Blender 后台协议冒烟'
+Write-Step '5/10 Blender 后台协议冒烟'
 if ($Blender) {
     $smoke = Join-Path $Tests 'smoke_bridge.py'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $smoke)
@@ -229,7 +230,7 @@ if ($Blender) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '6/8 MCP 工具冒烟（对着假桥接，不需要 Blender）'
+Write-Step '6/10 MCP 工具冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $probe = Invoke-Capture $Py @('-c', 'import mcp')
     if ($LASTEXITCODE -ne 0) {
@@ -251,7 +252,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '7/8 暂停门控冒烟（对着假桥接，不需要 Blender）'
+Write-Step '7/10 暂停门控冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $pauseSmoke = Join-Path $Tests 'mcp_pause_smoke.py'
     $output = Invoke-Capture $Py @($pauseSmoke)
@@ -267,7 +268,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '8/8 大帧回归（BridgeClient 真实路径）'
+Write-Step '8/10 大帧回归（BridgeClient 真实路径）'
 if ($Py) {
     $frameTest = Join-Path $Tests 'client_frame_test.py'
     $output = Invoke-Capture $Py @($frameTest)
@@ -277,6 +278,38 @@ if ($Py) {
     } else {
         Write-Fail '大帧回归失败（读循环可能被行上限打死）'
         Show-Tail $output 20
+    }
+} else {
+    Write-Skip '跳过：没有可用的 Python'
+}
+
+# ---------------------------------------------------------------------------
+Write-Step '9/10 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
+if ($Py) {
+    $sseTest = Join-Path $Tests 'host_sse_test.py'
+    $output = Invoke-Capture $Py @($sseTest)
+    if ($output -match 'HOST SSE OK') {
+        $passed = ([regex]::Matches($output, '\[ok\]')).Count
+        Write-Pass "宿主页面 /events 结构正常（$passed 项断言：frame.image 嵌在 frame 里且非空）"
+    } else {
+        Write-Fail '宿主页面 SSE 结构不对（浏览器可能永远停在「还没有帧」）'
+        Show-Tail $output 25
+    }
+} else {
+    Write-Skip '跳过：没有可用的 Python'
+}
+
+# ---------------------------------------------------------------------------
+Write-Step '10/10 相位馈值（新起 server 首调 bridge_status）'
+if ($Py) {
+    $gateTest = Join-Path $Tests 'gate_parity_test.py'
+    $output = Invoke-Capture $Py @($gateTest)
+    if ($output -match 'GATE OK') {
+        $passed = ([regex]::Matches($output, '\[ok\]')).Count
+        Write-Pass "gate.phase 与插件端相位一致（$passed 项断言）"
+    } else {
+        Write-Fail 'bridge_status 报的相位与插件端不一致（新进程可能报 IDLE）'
+        Show-Tail $output 25
     }
 } else {
     Write-Skip '跳过：没有可用的 Python'

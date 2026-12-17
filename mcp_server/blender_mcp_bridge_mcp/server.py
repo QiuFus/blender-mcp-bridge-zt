@@ -288,6 +288,9 @@ async def _run() -> None:
 def main(argv: list[str] | None = None) -> None:
     global CONFIG, BRIDGE
     CONFIG = _parse_args(argv)
+    # HostWeb 是模块导入时按默认 8766 建好的，这里必须把端口补进去；
+    # 否则 --web-port 静默失效：banner 打印你给的端口，实际监听还是 8766。
+    HOST_WEB.port = CONFIG.web_port
     BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.request_timeout)
     BRIDGE.set_frame_callback(HOST_WEB.publish_frame)
     asyncio.run(_run())

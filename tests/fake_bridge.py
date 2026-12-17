@@ -243,7 +243,14 @@ if __name__ == "__main__":
         default=0,
         help="把每帧填充到约这么多字节（>0 时用于压测行上限）",
     )
+    parser.add_argument(
+        "--phase",
+        default="RUNNING",
+        choices=["RUNNING", "PAUSE_REQUESTED", "PAUSED"],
+        help="启动时的暂停相位，用来复现「新起 server 首调 bridge_status 报错相位」",
+    )
     args = parser.parse_args()
+    PAUSE["phase"] = args.phase
     if args.frame_bytes > len(TINY_JPEG):
         FRAME_PAYLOAD = TINY_JPEG + b"\x00" * (args.frame_bytes - len(TINY_JPEG))
     asyncio.run(main(args.port))
