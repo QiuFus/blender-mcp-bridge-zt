@@ -15,10 +15,12 @@ from dataclasses import dataclass, field
 
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import TextContent
 
 from . import __version__
 from .client import BridgeCallError, BridgeClient, BridgeUnavailable
 from .host_web import HostWeb
+from .inbox import Inbox, default_inbox_path
 from .launcher import open_blender as launch_blender
 from .state_machine import PauseGate, ToolGateError
 
@@ -39,6 +41,8 @@ class Config:
     allow_save_roots: list = field(default_factory=list)
     # 待读补充指令时是否硬拦写操作（HUMAN_INTERRUPT）；关掉只留 piggyback 提示
     human_gate: bool = True
+    # 收件箱落盘位置；空 = %LOCALAPPDATA%\blender_mcp_bridge\inbox.json
+    inbox_file: str = ""
 
 
 CONFIG = Config()
@@ -46,25 +50,58 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.5.0")
+mcp = MCPServer("blender-mcp-bridge", version="0.6.0")
 
-HUMAN_HINT = "用户在你运行期间补充了要求，先调 get_human_instructions 取走并按它调整计划"
+HUMAN_HINT = "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
+HUMAN_MUST_CALL = "get_human_instructions"
 HUMAN_LATEST_CHARS = 120
+# 这三个工具不进「读也拦一拍」：不让人取指令、不看状态，就只会死循环
+HUMAN_EXEMPT = {"bridge_status", "get_pause_state", "get_human_instructions"}
+
+
+class _HumanState:
+    """收件箱相关的可观测状态 + 「读也挡一拍」的账。
+
+    calls_since_pending 的语义：最新一条指令到达后模型调了多少次工具。
+    0 就是「压根没调工具」—— 出问题时这一条最能定性。
+    """
+
+    def __init__(self) -> None:
+        self.last_call_at: float = 0.0
+        self.calls_since_pending: int = 0
+        self.pending_id: int | None = None
+        # 已经为哪些指令挡过一拍的读。严格一次：同一批不再挡第二次，否则每次调用都拦 = 死循环
+        self.read_blocked: set[int] = set()
+
+
+HUMAN = _HumanState()
 
 
 def _iso(ts: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 
 
+def _pending_items() -> list[dict]:
+    return HOST_WEB.peek_inbox()
+
+
 def _pending_summary() -> dict | None:
     """有待读指令时给一个极小的摘要；没有就返回 None（绝不写 null 字段）。"""
-    items = HOST_WEB.peek_inbox()
+    items = _pending_items()
     if not items:
         return None
     latest = str(items[-1].get("text") or "")
     if len(latest) > HUMAN_LATEST_CHARS:
         latest = latest[: HUMAN_LATEST_CHARS - 1] + "…"
-    return {"count": len(items), "latest": latest, "hint": HUMAN_HINT}
+    # 第一次被某次工具返回带出去的时刻，页面靠它区分「未读」与「已送出」
+    seen_at = HOST_WEB.mark_seen([int(item.get("id") or 0) for item in items])
+    HOST_WEB.extra_state["seen_at"] = seen_at
+    return {
+        "count": len(items),
+        "latest": latest,
+        "must_call": HUMAN_MUST_CALL,
+        "hint": HUMAN_HINT,
+    }
 
 
 def _dumps(payload) -> str:
@@ -72,7 +109,7 @@ def _dumps(payload) -> str:
 
     MCP 是请求-响应，服务端没法主动打断模型；模型下一次能读到的只有工具返回，
     所以待读指令必须夹在任何一次工具返回里，否则它只能一直躺着。
-    （get_viewport_snapshot 返回 Image，不经这里，见 NOTES。）
+    （get_viewport_snapshot 返回内容块列表，走 `_content_with_pending`，见下。）
     """
     if isinstance(payload, dict) and "human_pending" not in payload:
         pending = _pending_summary()
@@ -117,11 +154,22 @@ async def _refresh_gate() -> dict:
     return addon or {}
 
 
-def _human_interrupt(tool: str, items: list[dict]) -> ToolError:
-    """写操作被待读指令挡住时的错误体：原文、收到时间、下一步怎么办，一个都不少。"""
+def _human_interrupt(tool: str, items: list[dict], mode: str) -> ToolError:
+    """被待读指令挡住时的错误体：原文、收到时间、下一步怎么办，一个都不少。
+
+    mode: "write" = 写操作硬闸（每一拍都挡，直到取走）；
+          "read_once" = 读也挡一拍（同一批只挡一次，取走后连读都放行）。
+    """
     now = time.time()
+    next_step = (
+        "先调 get_human_instructions 取走这些指令，按它判断是否需要改计划，然后重试这次调用。"
+        "取走之后同一批指令不会再拦。"
+        if mode == "write"
+        else "先调 get_human_instructions 取走这些指令，再继续观察/操作。同一批指令只会挡这一次。"
+    )
     body = {
         "code": "HUMAN_INTERRUPT",
+        "mode": mode,
         "tool": tool,
         "count": len(items),
         "instructions": [
@@ -133,12 +181,72 @@ def _human_interrupt(tool: str, items: list[dict]) -> ToolError:
             }
             for item in items
         ],
-        "next": (
-            "先调 get_human_instructions 取走这些指令，按它判断是否需要改计划，"
-            "然后重试这次调用。取走之后同一批指令不会再拦。"
-        ),
+        "next": next_step,
     }
     return ToolError("HUMAN_INTERRUPT: " + json.dumps(body, ensure_ascii=False))
+
+
+def _note_call(tool: str) -> None:
+    """每次工具调用记一笔：最近调用时间 + 最新指令之后调了几次。"""
+    now = time.time()
+    HUMAN.last_call_at = now
+    items = _pending_items()
+    latest_id = int(items[-1].get("id") or 0) if items else None
+    if latest_id is None:
+        HUMAN.calls_since_pending = 0
+        HUMAN.pending_id = None
+        HUMAN.read_blocked.clear()
+    elif latest_id != HUMAN.pending_id:
+        # 这次调用之前那条指令刚到（或刚到不久）：这个调用本身算第 1 次
+        HUMAN.pending_id = latest_id
+        HUMAN.calls_since_pending = 1
+    else:
+        HUMAN.calls_since_pending += 1
+    HOST_WEB.extra_state.update(
+        {
+            "last_call_at": HUMAN.last_call_at,
+            "calls_since_pending": HUMAN.calls_since_pending,
+        }
+    )
+
+
+def _reset_after_drain() -> None:
+    """取走之后把计数器归零。
+
+    不归零的后果 /state 会一直显示「pending=0 但 calls_since_pending=6、seen_at 还留着上一次」，
+    页面上的三态就会自相矛盾 —— 数字必须是事实，不能是历史残留。
+    """
+    HUMAN.read_blocked.clear()  # 这批已经取走，不该再挡任何一次读
+    HUMAN.pending_id = None
+    HUMAN.calls_since_pending = 0
+    HOST_WEB.extra_state.update({"calls_since_pending": 0, "seen_at": 0})
+
+
+def _read_gate(tool: str) -> None:
+    """有待读时，读操作也挡一拍（同一批只挡一次）。
+
+    为什么连读都挡：上一轮实测就是「模型一直在读/抓图，从不写」，piggyback 挂在返回里，
+    但它可以一路忽略；挡一拍是把提示变成一次明确的失败，逼它处理。
+    """
+    if not CONFIG.human_gate or tool in HUMAN_EXEMPT:
+        return
+    items = _pending_items()
+    if not items:
+        return
+    ids = [int(item.get("id") or 0) for item in items]
+    if all(item_id in HUMAN.read_blocked for item_id in ids):
+        return  # 这批已经挡过一拍，不再挡第二次
+    HUMAN.read_blocked.update(ids)
+    raise _human_interrupt(tool, items, "read_once")
+
+
+async def _enter(tool: str, write: bool = False) -> None:
+    """所有工具的统一入口：先记账，再按读/写过闸。"""
+    _note_call(tool)
+    if write:
+        await _before_write(tool)
+    else:
+        _read_gate(tool)
 
 
 async def _before_write(tool: str) -> None:
@@ -153,14 +261,19 @@ async def _before_write(tool: str) -> None:
             f"暂停里还有 {addon.get('inflight', 0)} 个写操作在跑）"
         ) from exc
     if CONFIG.human_gate:
-        items = HOST_WEB.peek_inbox()
+        items = _pending_items()
         if items:
-            raise _human_interrupt(tool, items)
+            raise _human_interrupt(tool, items, "write")
 
 
 @mcp.tool()
 async def bridge_status() -> str:
-    """查询 Blender 桥接连接状态：是否连上、端口、插件版本、暂停相位、宿主页面端口。"""
+    """查询 Blender 桥接连接状态：是否连上、端口、插件版本、暂停相位、宿主页面端口。
+
+    返回里如果出现 human_pending，说明用户在你运行期间改了要求 —— 必须立刻调
+    get_human_instructions 取走，不要忽略。
+    """
+    _note_call("bridge_status")
     addon_payload: dict | None = None
     addon_error: str | None = None
     try:
@@ -180,7 +293,13 @@ async def bridge_status() -> str:
         "server": BRIDGE.server_info,
         "frames_received": BRIDGE.frame_count,
         "gate": GATE.describe(),
-        "human_gate": {"enabled": CONFIG.human_gate, "pending": HOST_WEB.pending_count},
+        "human_gate": {
+            "enabled": CONFIG.human_gate,
+            "pending": HOST_WEB.pending_count,
+            # 便于判「送没送到」：看到了没取走 = 提示强度问题；一直是 0 = 模型压根没调工具
+            "seen_at": HOST_WEB.inbox.stats()["seen_at"],
+            "calls_since_pending": HUMAN.calls_since_pending,
+        },
         "allow_execute_code": CONFIG.allow_execute_code,
         "save_roots": list(CONFIG.allow_save_roots),
         "host_page": f"http://127.0.0.1:{HOST_WEB.port}/" if HOST_WEB.running else None,
@@ -195,7 +314,12 @@ async def bridge_status() -> str:
 
 @mcp.tool()
 async def scene_sync() -> str:
-    """读取场景完整状态。暂停恢复后必须先调用一次，再基于新状态继续规划。"""
+    """读取场景完整状态。暂停恢复后必须先调用一次，再基于新状态继续规划。
+
+    返回里如果出现 human_pending，说明用户在你运行期间改了要求 —— 必须立刻调
+    get_human_instructions 取走，不要忽略。
+    """
+    await _enter("scene_sync")
     state = await _call("get_scene_state")
     pause = state.get("pause") or {}
     GATE.observe(pause)
@@ -206,6 +330,7 @@ async def scene_sync() -> str:
 @mcp.tool()
 async def list_objects(type: str = "", limit: int = 100, include_hidden: bool = True) -> str:
     """列出场景对象。type 可填 MESH/CAMERA/LIGHT 等（空表示全部）。"""
+    await _enter("list_objects")
     params = {"type": type, "limit": limit, "include_hidden": include_hidden}
     return _dumps(await _call("list_objects", params))
 
@@ -213,19 +338,31 @@ async def list_objects(type: str = "", limit: int = 100, include_hidden: bool = 
 @mcp.tool()
 async def get_object(name: str) -> str:
     """读取单个对象的变换、材质、修改器、网格统计。"""
+    await _enter("get_object")
     return _dumps(await _call("get_object", {"name": name}))
 
 
 @mcp.tool()
-async def get_viewport_snapshot(width: int = 960, height: int = 540) -> Image:
-    """按需抓一张当前视口的高分辨率快照（JPEG）。实时预览请开宿主页面。"""
+async def get_viewport_snapshot(width: int = 960, height: int = 540) -> list[Image | TextContent]:
+    """按需抓一张当前视口的高分辨率快照（JPEG）。实时预览请开宿主页面。
+
+    有待读补充指令时，返回的是 [图片, 文本] 两个内容块，文本块里带 human_pending；
+    没有待读就只返回图片（与老版本行为一致）。
+    """
+    await _enter("get_viewport_snapshot")
     data = await _call("snapshot", {"width": width, "height": height, "timeout": 20})
-    return Image(data=base64.b64decode(data["image"]), format="jpeg")
+    image = Image(data=base64.b64decode(data["image"]), format="jpeg")
+    pending = _pending_summary()
+    if not pending:
+        return [image]
+    # 抓图也要能带货：上一轮实测里模型整段时间只读/抓图，从不写，图片返回就是唯一信道
+    return [image, TextContent(type="text", text=_dumps({"human_pending": pending}))]
 
 
 @mcp.tool()
 async def get_pause_state() -> str:
     """查询暂停相位（IDLE / RUNNING / PAUSE_REQUESTED / PAUSED）与相关计数。"""
+    _note_call("get_pause_state")
     addon = await _call("get_pause_state")
     GATE.observe(addon)
     return _dumps({"gate": GATE.describe(), "addon": addon})
@@ -235,12 +372,15 @@ async def get_pause_state() -> str:
 async def get_human_instructions() -> str:
     """取走用户在宿主页面补充的指令（取走即清空）。**任何时刻都可以调**，不必等暂停或恢复。
 
-    只要还有未读指令，任何写操作都会被 HUMAN_INTERRUPT 拦住（只拦写，读不受影响）；
-    取走后同一批不再拦。所以看到别的工具返回里带 human_pending 时，就该先调这个。
+    只要还有未读指令，写操作会被 HUMAN_INTERRUPT 挡住（每一拍都挡）；其它工具
+    （读、抓图也算）第一次调用也会被挡一拍，取走即放行。所以看到任何工具返回里带
+    human_pending，就该立刻调这个。
     返回 taken_at（取走时刻）、count，以及每条指令的 text / received_at / age_s / source。
     """
     taken_at = time.time()
+    _note_call("get_human_instructions")
     items = HOST_WEB.drain_inbox()
+    _reset_after_drain()
     payload_items = []
     for item in items:
         at = float(item.get("at") or taken_at)
@@ -277,7 +417,7 @@ async def set_object_transform(
     返回里 applied / rolled_back / atomic / scene.changed 说明这次调用到底改了没有。
     暂停期间会被拒绝（AI_PAUSED）。
     """
-    await _before_write("set_object_transform")
+    await _enter("set_object_transform", write=True)
     params: dict = {"name": name}
     if location is not None:
         params["location"] = list(location)
@@ -303,7 +443,7 @@ async def execute_blender_code(code: str) -> str:
             "EXECUTE_CODE_DISABLED: 服务器启动时没有 --allow-execute-code，任意代码执行是关闭的。"
             "结构化写（如 set_object_transform）不受此开关影响。"
         )
-    await _before_write("execute_blender_code")
+    await _enter("execute_blender_code", write=True)
     result = await _call_detailed("execute_code", {"code": code})
     GATE.clear_sync_requirement()
     return _dumps(result)
@@ -323,7 +463,7 @@ async def create_primitive(
     返回里 applied / rolled_back / atomic / scene.changed 说明到底改没改。
     暂停期间会被拒绝（AI_PAUSED）。
     """
-    await _before_write("create_primitive")
+    await _enter("create_primitive", write=True)
     params: dict = {"type": type, "name": name}
     if location is not None:
         params["location"] = list(location)
@@ -339,7 +479,7 @@ async def create_primitive(
 @mcp.tool()
 async def delete_object(name: str, force: bool = False) -> str:
     """按名字删对象。目标是相机或灯光时必须显式 force=true（删掉可能让渲染/抓帧失效）。"""
-    await _before_write("delete_object")
+    await _enter("delete_object", write=True)
     result = await _call_detailed("delete_object", {"name": name, "force": bool(force)})
     GATE.clear_sync_requirement()
     return _dumps(result)
@@ -355,7 +495,7 @@ async def set_material_color(
 
     color 用 0..1 的 [r, g, b] 或 [r, g, b, a]。对象没有材质槽时会新建一个。
     """
-    await _before_write("set_material_color")
+    await _enter("set_material_color", write=True)
     params: dict = {"name": name, "color": list(color)}
     if material:
         params["material"] = material
@@ -375,7 +515,7 @@ async def add_modifier(
 
     params 里直接用 Blender 原生属性名（如 levels、count、use_axis），只开放常用几个。
     """
-    await _before_write("add_modifier")
+    await _enter("add_modifier", write=True)
     payload: dict = {"name": name, "type": type}
     if modifier_name:
         payload["modifier_name"] = modifier_name
@@ -389,7 +529,7 @@ async def add_modifier(
 @mcp.tool()
 async def set_modifier_param(name: str, modifier: str, params: dict) -> str:
     """改修改器参数，键名用 Blender 原生名；不认识的键会报 BAD_REQUEST 并列出可用的。"""
-    await _before_write("set_modifier_param")
+    await _enter("set_modifier_param", write=True)
     result = await _call_detailed(
         "set_modifier_param", {"name": name, "modifier": modifier, "params": params}
     )
@@ -432,7 +572,7 @@ async def save_blend(path: str) -> str:
             "在连接器参数（或直接启动命令）里加 --allow-save-root <绝对目录>，可多次；"
             "例如 --allow-save-root C:\\Dpan\\Qiufus_studio\\plugins\\out。"
         )
-    await _before_write("save_blend")
+    await _enter("save_blend", write=True)
     result = await _call_detailed(
         "save_blend", {"path": path, "roots": list(CONFIG.allow_save_roots)}
     )
@@ -453,7 +593,7 @@ async def export_glb(path: str, selection: bool = False) -> str:
             "NO_SAVE_ROOT: 没有配置保存白名单，save_blend 与 export_glb 都不可用。"
             "在连接器参数（或直接启动命令）里加 --allow-save-root <绝对目录>，可多次。"
         )
-    await _before_write("export_glb")
+    await _enter("export_glb", write=True)
     result = await _call_detailed(
         "export_glb",
         {"path": path, "selection": bool(selection), "roots": list(CONFIG.allow_save_roots)},
@@ -501,6 +641,13 @@ def _parse_args(argv: list[str] | None = None) -> Config:
         help="关掉「有待读补充指令时硬拦写操作」的开关（默认开）；piggyback 提示不受影响",
     )
     parser.add_argument(
+        "--inbox-file",
+        default="",
+        metavar="PATH",
+        help="补充指令收件箱的落盘位置（默认 %%LOCALAPPDATA%%\\blender_mcp_bridge\\inbox.json）；"
+        "多实例共用同一个文件即可共享未读",
+    )
+    parser.add_argument(
         "--request-timeout",
         type=float,
         default=30.0,
@@ -519,6 +666,7 @@ def _parse_args(argv: list[str] | None = None) -> Config:
         allow_execute_code=bool(args.allow_execute_code),
         allow_save_roots=list(args.allow_save_root or []),
         human_gate=not args.no_human_gate,
+        inbox_file=args.inbox_file,
     )
 
 
@@ -563,6 +711,7 @@ async def _run() -> None:
         f"{'http://127.0.0.1:%d/' % CONFIG.web_port if HOST_WEB.running else 'off'}"
         f" execute_code={'on' if CONFIG.allow_execute_code else 'off'}"
         f" human_gate={'on' if CONFIG.human_gate else 'off'}"
+        f" inbox={HOST_WEB.inbox.path}"
         # 把文本层编码写进横幅：自检靠它断言「启动时真的切成 UTF-8 了」，
         # 手工排查时也能一眼看到是不是被环境变量按回 cp936。
         f" stdio={_stdio_encoding()}"
@@ -581,6 +730,8 @@ def main(argv: list[str] | None = None) -> None:
     # HostWeb 是模块导入时按默认 8766 建好的，这里必须把端口补进去；
     # 否则 --web-port 静默失效：banner 打印你给的端口，实际监听还是 8766。
     HOST_WEB.port = CONFIG.web_port
+    # 收件箱同理：模块导入时用的是默认路径，这里按 --inbox-file 换掉
+    HOST_WEB.inbox = Inbox(CONFIG.inbox_file or default_inbox_path())
     BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.request_timeout)
     BRIDGE.set_frame_callback(HOST_WEB.publish_frame)
     asyncio.run(_run())

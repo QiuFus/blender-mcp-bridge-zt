@@ -197,20 +197,30 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
 - 顺带一个语义提醒：`save_blend` 成功后返回 `applied: true` 但 `scene.changed: false`，这不是
   bug —— 存盘不改场景内容，指纹自然认为没变。判断是否真的落盘要看 `path` 与 `bytes`。
 
-## 补充指令的信道（阶段 5 踩的）
+## 补充指令的信道（阶段 5 踩的，5.1 补的）
 
 - **MCP 没有服务端 → 模型的主动通道。** 唯一能保证模型读到的位置是「它下一次拿到的工具返回」，
   所以 `_dumps`（16 个文本工具的统一出口）里注入 `human_pending`。**别指望 notification / 日志 /
   stderr**：模型都不读。
-- **`get_viewport_snapshot` 漏在信道外**：它返回 `Image`（MCP 的图片内容块），不走 `_dumps`，
-  所以带不出 `human_pending`。真要用图片自查时，模型如果只调它，就看不见"用户刚说了话"。
-  这是已知的、刻意接受的缺口：给它塞文本会把图像返回变成混合内容块，收益不值。
-  缓解办法是写操作硬闸 —— 只要模型接下来要动场景，就一定会撞上 `HUMAN_INTERRUPT`。
-- **不要写 `human_pending: null`**：老调用方可能按"有 key 就有待读"来判，空值会让判断翻车。
-  没有待读就**整个 key 不出现**。
-- 硬闸只拦 `WRITE_OPS`，读操作必须放行：模型被挡住时得先去读指令，如果把读也拦了就是死锁。
+- **piggyback 会被"一路忽略"。** 真实实测：模型在"读/抓图为主"的阶段连续跑 7.7 分钟，收件箱里
+  第二条指令一直没被取走 —— 它每次返回都带着 `human_pending`，只是它从不写、也从不取。
+  结论：**光挂提示不够**，5.1 加了「读也挡一拍」和 `must_call` 的陈述式要求。
+- **`get_viewport_snapshot` 曾经漏在信道外**（5.1 已修）：它返回 `Image`，不走 `_dumps`。
+  现在改成有待读时返回 `[Image, TextContent]` 两块，文本块与 `_dumps` 同结构；没有待读只返回
+  `[Image]`，老客户端看不到任何变化。**回来的是列表，不是单个 `Image`** —— 改签名时注意
+  `_convert_to_content` 对 list/tuple 的支持（实测 `mcp` 2.3.0 支持，且两个块都真的发出去）。
+- **读闸必须严格"一拍"**：同一批指令只挡一次读（`HUMAN.read_blocked` 记 id），否则每次工具调用
+  都拦 = 死循环，模型连取指令的前置动作都做不了。取走后 `read_blocked` 要清。
+- **计数器必须在取走时归零**：`calls_since_pending` / `seen_at` 若不清，`/state` 会出现
+  "pending=0 但 calls_since_pending=6"的自相矛盾 —— 页面三态靠这三个数判断，数字必须是事实。
+- 硬闸拦写要**每一拍都拦**，读闸只拦一次：语义不同，别合并成一个判断。
 - 顺序是先暂停后待读。这两件事撞在一起时，`AI_PAUSED` 更贴近现场（人正在看场景）。
-- `--no-human-gate` 只关硬闸，**piggyback 照常送**：闸是"不许动"，piggyback 是"告诉你"，
-  两者不是同一个开关管的事。
+- `--no-human-gate` 关掉两道闸，**piggyback 照常送**：闸是"不许动"，piggyback 是"告诉你"。
+- **收件箱必须落盘**（5.1）：连接器重启会把内存队列清空，用户以为发了、其实没了。
+  `inbox.py` 用 mkstemp + `os.replace` 原子写，配 `msvcrt.locking` / `fcntl.flock` 文件锁；
+  多个 server 实例共用同一个 `--inbox-file` 时才安全。锁拿不到时退化为不加锁并打 stderr ——
+  宁可有竞态也不要直接崩，但这时**不要把同一个文件喂给多个实例**。
+- 收件箱文件是**用户数据**：自检一律把 `BLMCP_INBOX_FILE` 指到临时目录，别把测试指令写进真实的
+  未读里（`check.ps1` 已全局设置）。
 - `HostWeb.inbox` 会被 HTTP 线程（`/say`）与 asyncio 线程（工具调用）同时碰，
-  `append` / `clear` 不是跨线程原子的，已加 `_inbox_lock`；`peek_inbox` 只读不取走。
+  `ThreadingHTTPServer` 是多线程的；`Inbox` 内部有线程锁 + 文件锁两层，`peek_inbox` 只读不取走。

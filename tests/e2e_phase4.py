@@ -112,7 +112,7 @@ async def run() -> int:
             RESULT["open_blender"] = opened_payload
             check("open_blender",
                   opened_payload.get("launched") is True
-                  and opened_payload.get("addon_version") == "0.5.0",
+                  and opened_payload.get("addon_version") == "0.6.0",
                   json.dumps({k: opened_payload.get(k) for k in
                               ("launched", "reused", "addon_version", "elapsed_ms", "pid")},
                              ensure_ascii=False))

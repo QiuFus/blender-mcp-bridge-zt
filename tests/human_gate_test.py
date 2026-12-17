@@ -25,6 +25,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -39,6 +40,8 @@ PORT = DEFAULT_PORT
 DEFAULT_WEB_PORT = 8803
 WEB_PORT = DEFAULT_WEB_PORT
 FAILURES: list[str] = []
+# 收件箱落盘后必须指到临时文件，否则自检会把真实的未读指令搅和进来
+INBOX_FILE = Path(tempfile.gettempdir()) / "blmcp_test_human_gate_inbox.json"
 
 FIRST = "把立方体改成 2 米高，位置靠左"
 SECOND = "材质换成验收蓝"
@@ -91,7 +94,7 @@ def server_params(extra: list[str]) -> StdioServerParameters:
     env["PYTHONPATH"] = str(MCP_ROOT)
     env["PYTHONUNBUFFERED"] = "1"
     args = ["-m", "blender_mcp_bridge_mcp.server", "--bridge-port", str(PORT),
-            "--web-port", str(WEB_PORT), *extra]
+            "--web-port", str(WEB_PORT), "--inbox-file", str(INBOX_FILE), *extra]
     return StdioServerParameters(command=sys.executable, args=args, env=env)
 
 
@@ -151,15 +154,21 @@ async def stage_gate_on(session) -> None:
           and "get_human_instructions" in (body.get("next") or ""),
           json.dumps(body, ensure_ascii=False)[:240])
 
-    # ③ 读操作不拦，且返回里带 piggyback
+    # ③ 5.1 起读操作也挡一拍：第一次读被拦，同一批只挡这一次
+    blocked_read = await session.call_tool("list_objects", {"limit": 10})
+    blocked_read_detail = text_of(blocked_read)
+    check("read_blocked_once",
+          is_error(blocked_read) and '"mode": "read_once"' in blocked_read_detail
+          and FIRST in blocked_read_detail, blocked_read_detail[:240])
+
     listing = await session.call_tool("list_objects", {"limit": 10})
     payload = json.loads(text_of(listing)) if not is_error(listing) else {}
-    check("read_not_blocked",
+    check("read_passes_after_once",
           not is_error(listing) and '"total"' in text_of(listing), text_of(listing)[:120])
     check("piggyback_on_read",
           (payload.get("human_pending") or {}).get("count") == 1
           and (payload.get("human_pending") or {}).get("latest") == FIRST
-          and "get_human_instructions" in (payload.get("human_pending") or {}).get("hint", ""),
+          and (payload.get("human_pending") or {}).get("must_call") == "get_human_instructions",
           json.dumps(payload.get("human_pending"), ensure_ascii=False))
 
     state = host_state()
@@ -203,7 +212,12 @@ async def stage_gate_on(session) -> None:
 
 async def stage_gate_off(session) -> None:
     check("say_accepted_gate_off", say("随便加个球").get("ok") is True, "POST /say 没有成功")
-    allowed = await write_call(session, [0.0, 0.0, 2.0])
+    # ④ --no-human-gate：读也没被拦（行为回到「只提示不挡」）
+    listing_first = await session.call_tool("list_objects", {"limit": 10})
+    check("no_gate_read_not_blocked",
+          not is_error(listing_first) and '"total"' in text_of(listing_first),
+          text_of(listing_first)[:160])
+    allowed = await write_call(session, [0.0, 0.0, 0.1])
     payload = json.loads(text_of(allowed)) if not is_error(allowed) else {}
     # ⑤ --no-human-gate：写不被拦
     check("no_gate_does_not_block",
@@ -218,7 +232,8 @@ def main() -> int:
     global PORT, WEB_PORT
     PORT = find_free_port(int(os.environ.get("BLMCP_TEST_HUMAN_BRIDGE_PORT") or DEFAULT_PORT))
     WEB_PORT = find_free_port(int(os.environ.get("BLMCP_TEST_HUMAN_WEB_PORT") or DEFAULT_WEB_PORT))
-    print(f"[human_gate] bridge_port={PORT} web_port={WEB_PORT}", flush=True)
+    print(f"[human_gate] bridge_port={PORT} web_port={WEB_PORT} inbox={INBOX_FILE}", flush=True)
+    INBOX_FILE.unlink(missing_ok=True)
 
     fake = start_fake_bridge()
     try:

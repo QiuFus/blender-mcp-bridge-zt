@@ -40,7 +40,7 @@ def scene_state() -> dict:
         "unit_scale": 1.0,
         "collections": [{"name": "Collection", "objects": 2}],
         "pause": pause_state(),
-        "addon_version": "0.5.0",
+        "addon_version": "0.6.0",
         "blender_version": "5.3.1",
     }
 
@@ -349,7 +349,7 @@ def output_result(params: dict, suffix: str, op: str) -> dict:
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         writer.write(
-            json.dumps({"event": "hello", "addon": "blender_mcp_bridge", "version": "0.5.0",
+            json.dumps({"event": "hello", "addon": "blender_mcp_bridge", "version": "0.6.0",
                         "protocol": 1}).encode("utf-8") + b"\n"
         )
         await writer.drain()

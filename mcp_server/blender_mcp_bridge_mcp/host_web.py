@@ -10,9 +10,10 @@ import json
 import queue
 import threading
 import time
-from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from .inbox import Inbox
 
 HOST_DIR = Path(__file__).with_name("host")
 
@@ -38,9 +39,11 @@ class HostWeb:
         self.last_frame: dict | None = None
         self.last_frame_at: float = 0.0
         self.frames_published = 0
-        self.inbox: deque[dict] = deque(maxlen=100)
-        # HTTP 线程写、MCP 的 asyncio 线程读，deque 的 append/clear 不是跨线程原子的
-        self._inbox_lock = threading.Lock()
+        # 收件箱落盘：进程重启后未读还在（否则用户以为发了，其实没了）
+        self.inbox = Inbox()
+        # server 每次工具调用会往这里写可观测字段（last_call_at / calls_since_pending / seen_at），
+        # /state 直接摊开给页面看
+        self.extra_state: dict = {}
         # 最近一次「Agent 取走指令」的时间戳：页面靠它显示「已被 Agent 读取 HH:MM:SS」
         self.last_taken_at: float = 0.0
         self.on_stream_wanted = None  # 由 server 注入：回调 (bool) -> None
@@ -137,27 +140,25 @@ class HostWeb:
 
     # ---- 人工补充指令 ---------------------------------------------------
     def push_instruction(self, text: str) -> dict:
-        item = {"text": text, "at": time.time(), "source": "host"}
-        with self._inbox_lock:
-            self.inbox.append(item)
-            count = len(self.inbox)
-        self._broadcast({"type": "say", "text": text, "at": item["at"], "pending": count})
+        item = self.inbox.push(text, source="host")
+        self._broadcast(
+            {"type": "say", "text": text, "at": item["at"], "pending": self.pending_count}
+        )
         return item
 
     @property
     def pending_count(self) -> int:
-        with self._inbox_lock:
-            return len(self.inbox)
+        return len(self.inbox.peek())
 
     def peek_inbox(self) -> list[dict]:
         """只读快照，不取走 —— 写操作硬闸与工具返回的 piggyback 都用它。"""
-        with self._inbox_lock:
-            return list(self.inbox)
+        return self.inbox.peek()
+
+    def mark_seen(self, ids: list[int] | None = None) -> float:
+        return self.inbox.mark_seen(ids)
 
     def drain_inbox(self) -> list[dict]:
-        with self._inbox_lock:
-            items = list(self.inbox)
-            self.inbox.clear()
+        items = self.inbox.drain()
         if items:
             self.last_taken_at = time.time()
             # 页面据此把「未读 N」清零并显示「已被 Agent 读取 HH:MM:SS」
@@ -201,6 +202,7 @@ def _build_handler(app: HostWeb):
                 self.wfile.write(body)
                 return
             if path == "/state":
+                inbox_stats = app.inbox.stats()
                 self._send_json(
                     {
                         "frames_published": app.frames_published,
@@ -208,9 +210,13 @@ def _build_handler(app: HostWeb):
                         "last_frame_at": app.last_frame_at,
                         "running": app.running,
                         "port": app.port,
-                        # 「送到没送到」在地面上要说得清：页面靠这两个字段显示未读数与读取时间
-                        "pending_instructions": app.pending_count,
+                        # 「送到没送到」在地面上要说得清：页面靠这几个字段显示
+                        # 未读 / 已送出 / 已读取 三态
+                        "pending_instructions": inbox_stats["pending"],
+                        "pending_since": inbox_stats["pending_since"],
+                        "seen_at": inbox_stats["seen_at"],
                         "last_taken_at": app.last_taken_at,
+                        **app.extra_state,
                     }
                 )
                 return

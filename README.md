@@ -24,7 +24,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.5.0**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.6.0**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -67,7 +67,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.5.0.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.6.0.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -113,7 +113,7 @@ python -m venv .venv
 | `scene_sync` | 读取场景完整状态（恢复后必须先调） | 只读 |
 | `list_objects` | 列对象，可按类型过滤 | 只读 |
 | `get_object` | 单个对象的变换、材质、修改器、网格统计 | 只读 |
-| `get_viewport_snapshot` | 按需抓一张高分辨率视口快照（JPEG） | 只读 |
+| `get_viewport_snapshot` | 按需抓一张高分辨率视口快照（JPEG）；有待读补充指令时额外返回一个文本块 | 只读 |
 | `get_pause_state` | 查询暂停相位、在飞的写操作数、最近一次写的结果 | 只读 |
 | `get_human_instructions` | 取走宿主页面输入的补充指令，**任何时刻可调**（取走即清空） | 只读 |
 | `set_object_transform` | 改一个对象的 location / rotation_euler / scale | 写（结构化，原子） |
@@ -199,10 +199,11 @@ python -m venv .venv
 - 恢复（`PAUSED → RUNNING`）之后，下一个写调用会先被 `NEED_SCENE_SYNC` 拦住，
   必须先调一次 `scene_sync` 重新读场景。
 
-## 运行中补充要求怎么送达（阶段 5）
+## 运行中补充要求怎么送达（阶段 5 / 5.1）
 
 MCP 是**请求-响应**，服务端没法主动打断模型：它不会在你说话时把消息塞进模型的上下文。
-所以这里不假装能"推送"，而是用两道防线把指令送到模型眼皮底下。
+所以这里不假装能"推送"，而是用两道防线把指令送到模型眼皮底下，三道手段保证它在
+"只读、只抓图、根本不写"的阶段也别静默。
 
 **第一道：piggyback（夹带）。** 只要还有未读指令，**任何文本工具的返回**都会多出一个字段：
 
@@ -210,27 +211,51 @@ MCP 是**请求-响应**，服务端没法主动打断模型：它不会在你�
 "human_pending": {
   "count": 1,
   "latest": "立方体改成 2 米高，位置靠左",
-  "hint": "用户在你运行期间补充了要求，先调 get_human_instructions 取走并按它调整计划"
+  "must_call": "get_human_instructions",
+  "hint": "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
 }
 ```
 
 `latest` 最多 120 字；**没有待读时这个 key 根本不出现**（不是 `null` —— 老调用方不该看见新字段）。
-模型下一次读工具返回就会看到它，这是唯一可靠的信道。例外：`get_viewport_snapshot` 返回的是图片，
-不经这条出口，拿不到 piggyback（详见 `NOTES.md`）。
+`must_call` 是硬指路：看到的模型没有"要不要取"的判断空间。`bridge_status` 与 `scene_sync`
+的 description 里也各写了一句同名要求。
 
-**第二道：写操作硬闸。** 待读不为空时，**所有写操作直接拒绝**：
+抓图（`get_viewport_snapshot`）在 5.1 起也带货：有待读时返回 **`[图片, 文本]` 两个内容块**，
+文本块结构与上面完全一致；没有待读时只返回图片（老客户端行为不变）。
+
+**第二道：硬闸。** 待读不为空时，**所有写操作直接拒绝**：
 
 ```
-HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","tool":"set_object_transform","count":1,
+HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_transform","count":1,
   "instructions":[{"text":"…","received_at":"2026-12-17 14:52:21","age_s":0.0,"source":"host"}],
   "next":"先调 get_human_instructions 取走这些指令…然后重试这次调用"}
 ```
 
-- 只拦写，读一律放行（`scene_sync` / `list_objects` 照常可调，否则模型连看都没得看）。
-- **取走即放行**：同一批指令只拦一次，不会死锁。
+- **读也挡一拍**（5.1 新增）：除 `get_human_instructions` / `bridge_status` / `get_pause_state`
+  三个豁免工具外，任何工具的**第一次**调用会被 `mode: "read_once"` 挡住 —— 因为上一轮实测里
+  模型整段时间只读/抓图、从不写，piggyback 挂在返回里它可以一路忽略，挡一拍才逼它处理。
+- **严格一拍**：同一条指令只挡一次，取走即放行，绝不会每拍都拦（那会变成死循环）。
+- 写操作在取走之前**每一拍都拦**（读的"只挡一次"不影响写）。
 - 顺序上**先查暂停再查待读**：人在喊停的时候，`AI_PAUSED` 比 `HUMAN_INTERRUPT` 更贴近现场。
-- 开关 `--no-human-gate`（默认开）关掉硬闸，但 piggyback 仍然送 —— 它们解决的是两个问题。
-- `bridge_status` 透出 `human_gate: {enabled, pending}`，一眼看见硬闸状态与未读数。
+- 开关 `--no-human-gate`（默认开）关掉两道闸，但 piggyback 仍然送 —— 它们解决的是两个问题。
+- `bridge_status` 透出 `human_gate: {enabled, pending, seen_at, calls_since_pending}`。
+
+**收件箱落盘（5.1）。** 未读指令写在 `--inbox-file` 指定的 JSON 文件里，默认
+`%LOCALAPPDATA%\blender_mcp_bridge\inbox.json`（没有该变量时退 `~/.local/share`）。
+连接器重启后未读还在，不会再"用户以为发了、其实没了"。多个会话同时开时给**同一个**
+`--inbox-file` 即可共享未读；给不同的则是各自的队列。
+
+**页面三态。** 宿主页面把送达过程拆成三态：`未读`（模型还没在任何返回里见过，`seen_at = 0`）→
+`已送出·未取走`（见过但没调 `get_human_instructions`）→ `已读取`（显示 `HH:MM:SS`）。
+未读超过 30 秒变黄，并写明"Agent 还没取走（已等 N 秒，期间调用 M 次工具）"。
+
+**出问题时怎么判（`/state` 三个字段）：**
+
+| 现象 | 结论 |
+| --- | --- |
+| `calls_since_pending = 0` | 模型压根没调工具 —— 这一轮结束了，在对话框再说一句 |
+| `calls_since_pending > 0` 且 `seen_at > 0`、`pending` 仍为 1 | 看到了不取，是提示强度问题 |
+| `pending` 一直是 1、`last_call_at` 不动 | 是本进程没收（或页面与 server 不是同一个收件箱） |
 
 **诚实边界（这条必须让用户知道）**：指令是在**模型下一次工具调用**时才送达的。如果这一轮已经结束、
 模型不再调工具，它就躺在队列里 —— 需要用户在对话框里再说一句，把模型重新叫起来，piggyback 才会出现。
@@ -257,12 +282,14 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","tool":"set_object_transform","count"
 `bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟是手动 pump 的，
 覆盖不到 timers 这一层）。
 
-`check.ps1` 依次校验 15 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
+`check.ps1` 依次校验 16 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
 暂停状态机 + 写操作 + 四个建模工具 + 存盘/导出，43 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，
 不需要 Blender，16 项断言）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio
 行上限把读循环打死）、宿主页面 SSE 结构、相位馈值、中文名 stdio 往返（cp936 环境下横幅必须报 UTF-8）、
 建模工具协议与错误分支、`open_blender` 复用与端口占用、写文件白名单与宿主页面端口冲突、
-补充指令送达与写操作硬闸（16 项断言）。全部通过才返回 0。
+补充指令送达与写操作硬闸（16 项断言）、读也挡一拍与收件箱落盘（20 项断言）。全部通过才返回 0。
+
+自检期间 `BLMCP_INBOX_FILE` 被指到临时目录，不会读到你真实的未读，也不会往真实收件箱里写东西。
 
 真机启动那条（`open_blender` 真的拉起 Blender 并抓一张图）不进自检——它要弹窗：
 `.venv\Scripts\python.exe tests\e2e_phase4.py`，产物落在工作区 `acceptance\`。
