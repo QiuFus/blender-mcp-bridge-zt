@@ -131,10 +131,23 @@ python -m venv .venv
 
 - `create_primitive` 重名**报错**，不静默改成 `Cube.001` —— 后面按名字找对象时会找不到，比报错难查。
 - `delete_object` 删相机/灯光要显式 `force=true`：删掉相机，抓帧和渲染就直接废了。
+  另外**删对象不删材质**：`obj.data.materials` 里的材质数据块会留在 `bpy.data.materials` 里
+  （可能被别的对象共用，贸然删会连带弄坏别人）—— 想清干净得自己用 `execute_blender_code`
+  或 Blender 的 Outliner 手动删。
 - `set_material_color` 写的是 `material.diffuse_color`（Solid 模式视口颜色），
   **不是**节点里的 Base Color；只改节点在 Solid 下什么都看不见。
+  材质**按名字复用**：先查 `bpy.data.materials`，有就把槽绑到那个已有数据块，没有才新建 ——
+  否则同名第二次会悄悄多出 `验收蓝_zt.001`、`.002`。返回里 `created` / `reused` 说明这次是新建还是复用。
 - `add_modifier` / `set_modifier_param` 只开放细分（`SUBSURF`）、镜像（`MIRROR`）、阵列（`ARRAY`）
   的常用属性，键名就是 Blender 原生名（`levels`、`count`、`use_axis`…），不认识的键直接报错并列出可用项。
+- `set_modifier_param` 的 `modifier` 要填**修改器自己的名字**（默认是类型的首字母大写形式，
+  如 `Subsurf`），不是类型名（`subsurf` / `Subdivision`）。名字填错会回 `NOT_FOUND`，
+  报错正文里直接给出「现有：['Subsurf']」，照抄即可：
+
+  ```json
+  {"name": "Cube", "modifier": "Subsurf", "params": {"levels": 3}}
+  ```
+
 
 `open_blender` 的探测顺序：`BLENDER_EXE` → 仓库上层 `Tools\Blender-*\blender.exe`（本项目惯例，
 不装 Program Files）→ `Program Files\Blender Foundation\Blender*`。**不走 PATH**。

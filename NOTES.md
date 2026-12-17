@@ -93,8 +93,14 @@
 - **重名必须报错，不能让 Blender 自己加后缀**：`obj.name = "Cube"` 在已有 `Cube` 时会静默变成
   `Cube.001`，之后按名字找不到对象，比报错难查得多。`op_create_primitive` 先查 `bpy.data.objects`，
   赋值后再比对 `obj.name`，不一致就删掉新对象并报 `NAME_EXISTS`。
-- **修改器的默认名是 `type.title()`**（`SUBSURF` → `Subsurf`）。测试里按名字取修改器时要按这个写，
-  别写成 `SUBSURF`。
+- **`bpy.data.materials.new(name)` 不会报重名，它会悄悄建 `name.001`**。用户连跑两次
+  `set_material_color` 就发现场景里堆了 `验收蓝_zt`、`验收蓝_zt.001`。正确做法：先
+  `bpy.data.materials.get(wanted)`，命中就复用（必要时重绑材质槽），没有才 `new()`；
+  返回值用 `created` / `reused` / `rebound_to_slot` 说清这次到底干了什么。
+- **删对象不删材质数据块**：`bpy.data.objects.remove()` 之后，材质还留在 `bpy.data.materials`
+  里（可能被别的对象共用）。这是既定行为，README 已写明；要清得自己用 `execute_blender_code`。
+- **修改器的默认名是 `type.title()`**（`SUBSURF` → `Subsurf`）。`set_modifier_param` 的
+  `modifier` 参数要填这个名字而不是类型名；填 `Subdivision` 会 `NOT_FOUND`，报错里会列「现有：['Subsurf']」。
 - 修改器参数只开放白名单（`MODIFIER_PARAMS`），未知键直接 `BAD_REQUEST` 并回 `supported` 列表；
   比「静默忽略」好排查得多。向量属性（`use_axis` 等）直接 `setattr(mod, key, tuple)` 就行。
 - **Blender 5.x 的 `blender.exe` 可能是启动器**：`subprocess.Popen` 拿到的 pid 会在真正窗口出现前退出，

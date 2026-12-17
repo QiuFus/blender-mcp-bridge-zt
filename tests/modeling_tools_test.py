@@ -175,6 +175,35 @@ async def stage_running() -> None:
             check("set_material_color_on_missing_object",
                   is_error(no_slot) and "NOT_FOUND" in text_of(no_slot), text_of(no_slot)[:160])
 
+            # 同名材质第二次必须复用已有数据块，不能冒出 P4_Blue.001
+            for extra in ("P4_Second", "P4_Third", "P4_Fourth"):
+                await session.call_tool("create_primitive",
+                                        {"type": "plane", "name": extra, "location": [0, 0, 0]})
+            reuse = await session.call_tool("set_material_color",
+                                            {"name": "P4_Second", "color": [0.1, 0.2, 0.9],
+                                             "material": "P4_Red"})
+            reuse_payload = json.loads(text_of(reuse)) if not is_error(reuse) else {}
+            check("material_reused_by_name",
+                  reuse_payload.get("reused") is True
+                  and reuse_payload.get("created") is False
+                  and reuse_payload.get("material") == "P4_Red",
+                  text_of(reuse)[:200])
+
+            fresh = await session.call_tool("set_material_color",
+                                            {"name": "P4_Third", "color": [0.1, 0.2, 0.9],
+                                             "material": "P4_Blue"})
+            fresh_payload = json.loads(text_of(fresh)) if not is_error(fresh) else {}
+            again = await session.call_tool("set_material_color",
+                                            {"name": "P4_Fourth", "color": [0.1, 0.2, 0.9],
+                                             "material": "P4_Blue"})
+            again_payload = json.loads(text_of(again)) if not is_error(again) else {}
+            check("material_no_dot_001",
+                  fresh_payload.get("created") is True
+                  and again_payload.get("reused") is True
+                  and again_payload.get("material") == "P4_Blue",
+                  text_of(again)[:200])
+
+
             modifier = await session.call_tool(
                 "add_modifier", {"name": "Cube", "type": "subsurf", "params": {"levels": 2}}
             )

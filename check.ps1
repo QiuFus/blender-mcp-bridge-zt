@@ -338,7 +338,7 @@ if ($Py) {
     $output = Invoke-Capture $Py @($modelingTest)
     if ($output -match 'MODELING OK') {
         $passed = ([regex]::Matches($output, '\[ok\]')).Count
-        Write-Pass "create/delete/material/modifier 全通（$passed 项断言：重名、删相机要 force、未知参数都被拦住）"
+        Write-Pass "create/delete/material/modifier 全通（$passed 项断言：重名、删相机要 force、材质按名字复用、未知参数都被拦住）"
     } else {
         Write-Fail '建模工具协议或错误分支不对'
         Show-Tail $output 30

@@ -469,11 +469,26 @@ def _read_color(raw: Any) -> tuple[float, float, float, float]:
     return (values[0], values[1], values[2], values[3])
 
 
+def _bind_first_material_slot(obj, material):
+    """把 material 绑到对象的第一个材质槽，返回这个槽原来绑的材质（没有则 None）。"""
+    previous = None
+    for slot in obj.material_slots:
+        previous = slot.material
+        slot.material = material
+        return previous
+    obj.data.materials.append(material)
+    return None
+
+
 def op_set_material_color(params: dict) -> dict:
     """给对象建/改材质并设 `diffuse_color`。
 
     注意：Solid 模式视口显示颜色读的是 `material.diffuse_color`，**不是**节点里的
     Base Color。只改节点颜色在 Solid 模式下看不到任何变化（这个坑踩过）。
+
+    材质按名字复用：`bpy.data.materials.new()` 遇到已存在的名字会**悄悄建一个
+    `xxx.001`**，反复调用就会在场景里堆一串垃圾数据块。所以这里先按名字查
+    `bpy.data.materials`，有就复用（必要时重新绑到槽上），没有才新建。
     """
     obj = _require_object(params, "set_material_color")
     data = getattr(obj, "data", None)
@@ -485,13 +500,30 @@ def op_set_material_color(params: dict) -> dict:
     wanted_name = params.get("material")
 
     before_fp = fingerprint.scene_fingerprint()
-    slot = next((slot.material for slot in obj.material_slots if slot.material), None)
+    slot_material = next((slot.material for slot in obj.material_slots if slot.material), None)
     created = False
-    material = slot
-    if material is None:
-        material = bpy.data.materials.new(wanted_name or f"{obj.name}_Material")
+    reused = False
+    rebound = False
+    material = slot_material
+
+    if wanted_name:
+        existing = bpy.data.materials.get(wanted_name)
+        if existing is not None:
+            material = existing
+            reused = True
+            if slot_material != existing:
+                _bind_first_material_slot(obj, existing)
+                rebound = True
+        elif slot_material is None:
+            material = bpy.data.materials.new(wanted_name)
+            obj.data.materials.append(material)
+            created = True
+        # 槽里有材质、但想要的名字不存在 → 沿用槽里的材质，下面改名
+    elif slot_material is None:
+        material = bpy.data.materials.new(f"{obj.name}_Material")
         obj.data.materials.append(material)
         created = True
+
     old_color = tuple(float(v) for v in material.diffuse_color)
     old_name = material.name
     try:
@@ -510,6 +542,8 @@ def op_set_material_color(params: dict) -> dict:
                         obj.data.materials.pop(index=index)
                         break
                 bpy.data.materials.remove(material)
+            elif rebound:
+                _bind_first_material_slot(obj, slot_material)
         except Exception:  # noqa: BLE001
             restored = False
         _fail_write("WRITE_FAILED", f"{type(exc).__name__}: {exc}", before_fp, restored, object=obj.name)
@@ -519,6 +553,8 @@ def op_set_material_color(params: dict) -> dict:
         "object": obj.name,
         "material": material.name,
         "created": created,
+        "reused": reused,
+        "rebound_to_slot": rebound,
         "applied": True,
         "rolled_back": False,
         "atomic": True,

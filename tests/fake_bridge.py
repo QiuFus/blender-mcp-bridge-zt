@@ -64,9 +64,12 @@ def pause_state() -> dict:
     }
 
 
+# 假桥接里的「材质数据块库」：按名字复用，模拟真实侧 bpy.data.materials 的行为
+MATERIALS: dict = {}
+
+
 # 测试用可控相位：mcp 冒烟通过 _test_set_phase 直接摆位
-PAUSE = {
-    "phase": "RUNNING",
+PAUSE = {    "phase": "RUNNING",
     "inflight": 0,
     "writes_applied": 0,
     "writes_rejected": 0,
@@ -216,11 +219,19 @@ def material_result(params: dict) -> dict:
         return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "color 必须是 3 或 4 个数字"}}
     PAUSE["writes_applied"] += 1
     PAUSE["last_write"] = {"op": "set_material_color", "ok": True, "applied": True}
+    # 真实桥接按名字复用材质数据块（否则每次都多一个 .001），假桥接照样模拟
+    wanted = params.get("material") or f"{obj['name']}_Material"
+    reused = wanted in MATERIALS
+    if not reused:
+        MATERIALS[wanted] = [0.8, 0.8, 0.8, 1.0]
+    before = list(MATERIALS[wanted])
+    MATERIALS[wanted] = [round(float(v), 6) for v in list(color)] + ([1.0] if len(color) == 3 else [])
     return {"ok": True, "result": {
-        "object": obj["name"], "material": params.get("material") or f"{obj['name']}_Material",
-        "created": True, "applied": True, "rolled_back": False, "atomic": True,
-        "before": {"diffuse_color": [0.8, 0.8, 0.8, 1.0]},
-        "after": {"diffuse_color": list(color) + ([1.0] if len(color) == 3 else [])},
+        "object": obj["name"], "material": wanted,
+        "created": not reused, "reused": reused, "rebound_to_slot": False,
+        "applied": True, "rolled_back": False, "atomic": True,
+        "before": {"diffuse_color": before},
+        "after": {"diffuse_color": MATERIALS[wanted]},
         "scene": {"changed": False, "before": "aaa", "after": "aaa"},
     }}
 

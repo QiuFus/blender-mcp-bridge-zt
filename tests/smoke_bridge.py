@@ -102,53 +102,83 @@ def client_worker():
 
 
 class Conn:
-    """一条连接，一次只发一个请求（服务端按 id 回，串行够用）。"""
+    """一条连接，一次只发一个请求（服务端按 id 回，串行够用）。
+
+    **不能把 `select` 和 `makefile` 混用**：`SocketIO` 自己带缓冲区，`select` 只看内核
+    缓冲区。一旦广播（暂停相位变化等）和本次响应挤在同一次 `recv` 里，后面的行已经在
+    用户态缓冲里，`select` 会一直说「没数据」，于是等满 20 秒误报「无响应」。
+    这里改成非阻塞裸 socket + 自己的行缓冲，读到几行就都拆出来，匹配不上 id 的直接丢。
+    """
 
     def __init__(self, port: int = PORT) -> None:
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=20)
-        self.stream = self.sock.makefile("rwb")
+        self.sock.setblocking(False)
+        self._buf = b""
         self._id = 0
 
     def send(self, op: str, params: dict | None = None) -> int:
         self._id += 1
-        request_id = self._id
-        payload = {"id": request_id, "op": op, "params": params or {}}
-        self.stream.write(json.dumps(payload).encode("utf-8") + b"\n")
-        self.stream.flush()
-        return request_id
+        payload = json.dumps({"id": self._id, "op": op, "params": params or {}}).encode("utf-8") + b"\n"
+        view = memoryview(payload)
+        deadline = time.time() + 10.0
+        while view:
+            try:
+                sent = self.sock.send(view)
+            except BlockingIOError:
+                if time.time() > deadline:
+                    raise RuntimeError(f"{op} 发送超时")
+                select.select([], [self.sock], [], 0.01)
+                continue
+            view = view[sent:]
+        return self._id
 
-    def wait(self, request_id: int) -> dict:
-        while True:
-            line = self.stream.readline()
+    def _pump_socket(self) -> list[dict]:
+        """读一次 socket，返回缓冲区里所有完整的行。"""
+        try:
+            chunk = self.sock.recv(65536)
+        except BlockingIOError:
+            chunk = b""
+        except OSError as exc:
+            raise RuntimeError(f"连接出错：{exc}") from exc
+        if chunk:
+            self._buf += chunk
+        messages = []
+        while b"\n" in self._buf:
+            line, self._buf = self._buf.split(b"\n", 1)
+            line = line.strip()
             if not line:
-                raise RuntimeError("连接被关闭")
-            message = json.loads(line.decode("utf-8"))
-            if message.get("id") == request_id:
-                return message
+                continue
+            try:
+                messages.append(json.loads(line.decode("utf-8")))
+            except json.JSONDecodeError:
+                continue  # 半截或非 JSON 的行直接跳过，不让测试因为噪音挂掉
+        return messages
 
-    def call(self, op: str, params: dict | None = None) -> dict:
-        return self.wait(self.send(op, params))
+    def wait(self, request_id: int, seconds: float = 20.0, pump: bool = True) -> dict:
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if pump:
+                addon.pump()
+            for message in self._pump_socket():
+                if message.get("id") == request_id:
+                    return message
+            time.sleep(0.002)
+        raise RuntimeError(f"id={request_id} 在 {seconds} 秒内没有响应")
+
+    def call(self, op: str, params: dict | None = None, seconds: float = 20.0) -> dict:
+        """不 pump：只用来打「服务线程自己回答」的操作，或刻意把写压在队列里观察。"""
+        return self.wait(self.send(op, params), seconds=seconds, pump=False)
 
     def call_pumped(self, op: str, params: dict | None = None, seconds: float = 20.0) -> dict:
         """主线程就是 pump，所以等响应时必须一边等一边喂队列。"""
         request_id = self.send(op, params)
-        deadline = time.time() + seconds
-        while time.time() < deadline:
-            addon.pump()
-            if not select.select([self.sock], [], [], 0)[0]:
-                time.sleep(0.002)
-                continue
-            line = self.stream.readline()
-            if not line:
-                raise RuntimeError("连接被关闭")
-            message = json.loads(line.decode("utf-8"))
-            if message.get("id") == request_id:
-                return message
-        raise RuntimeError(f"{op} 在 {seconds} 秒内没有响应")
+        try:
+            return self.wait(request_id, seconds=seconds, pump=True)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{op} 无响应：{exc}") from exc
 
     def close(self) -> None:
         try:
-            self.stream.close()
             self.sock.close()
         except OSError:
             pass
@@ -370,6 +400,20 @@ def stage_four() -> None:
                bool(obj.material_slots) and obj.material_slots[0].material == mat,
                f"slots={[s.material.name if s.material else None for s in obj.material_slots]}")
 
+        # 同名材质必须复用已有数据块：反复调用不能在场景里堆 P4_Red.001 / .002
+        for extra in ("P4_A", "P4_B"):
+            writer.call_pumped("create_primitive", {"type": "plane", "name": extra})
+        reuse_one = writer.call_pumped("set_material_color",
+                                       {"name": "P4_A", "color": [0.2, 0.4, 0.9], "material": "P4_Red"})
+        reuse_two = writer.call_pumped("set_material_color",
+                                       {"name": "P4_B", "color": [0.2, 0.4, 0.9], "material": "P4_Red"})
+        reuse_result = reuse_two.get("result") or {}
+        red_variants = [m.name for m in bpy.data.materials if m.name.startswith("P4_Red.")]
+        record("set_material_color_reuses_by_name",
+               reuse_two.get("ok") is True and reuse_result.get("reused") is True
+               and reuse_result.get("material") == "P4_Red" and not red_variants,
+               f"reused={reuse_result.get('reused')} name={reuse_result.get('material')} 多余数据块={red_variants}")
+
         camera_color = writer.call_pumped("set_material_color",
                                           {"name": "Camera", "color": [1.0, 1.0, 1.0]})
         camera_error = camera_color.get("error") or {}
@@ -389,6 +433,9 @@ def stage_four() -> None:
         record("delete_object",
                deleted.get("ok") is True and bpy.data.objects.get("P4_Cube") is None,
                json.dumps((deleted.get("result") or {}).get("scene"), ensure_ascii=False)[:120])
+        record("delete_object_keeps_material",
+               bpy.data.materials.get("P4_Red") is not None,
+               "删对象不删材质数据块（这是既定行为，文档里写明了）")
     except Exception:  # noqa: BLE001
         record("stage_four", False, traceback.format_exc(limit=4))
     finally:
