@@ -24,7 +24,7 @@ TINY_JPEG = base64.b64decode(
 )
 
 
-FAKE_VERSION = "0.7.1"
+FAKE_VERSION = "0.8.0"
 
 
 def scene_state() -> dict:
@@ -136,13 +136,15 @@ OBJECTS = [
      "hide_viewport": False, "hide_render": False, "visible": True, "modifiers": []},
 ]
 
-PRIMITIVE_TYPES = ("cube", "sphere", "cylinder", "plane")
-MODIFIER_TYPES = ("SUBSURF", "MIRROR", "ARRAY")
+PRIMITIVE_TYPES = ("cube", "sphere", "cylinder", "plane", "cone", "icosphere", "circle")
+MODIFIER_TYPES = ("SUBSURF", "MIRROR", "ARRAY", "DECIMATE", "BEVEL")
 MODIFIER_KEYS = {
     "SUBSURF": ("levels", "render_levels", "quality", "use_limit_surface"),
     "MIRROR": ("use_axis", "use_bisect_axis", "merge_threshold", "use_clip"),
     "ARRAY": ("count", "use_relative_offset", "relative_offset_displace",
               "use_constant_offset", "constant_offset_displace"),
+    "DECIMATE": ("ratio", "decimate_type"),
+    "BEVEL": ("width", "segments", "limit_method", "angle_limit"),
 }
 
 
@@ -186,6 +188,8 @@ def created_result(params: dict) -> dict:
         "location": params.get("location") or [0, 0, 0],
         "rotation_euler": params.get("rotation") or [0, 0, 0],
         "scale": scale,
+        "vertices": 8, "edges": 12, "faces": 6,
+        "params": params.get("params") or {},
         "scene": {"changed": True, "before": "aaa", "after": "bbb"},
     }}
 
@@ -259,7 +263,7 @@ def modifier_result(params: dict) -> dict:
     PAUSE["last_write"] = {"op": "add_modifier", "ok": True, "applied": True}
     return {"ok": True, "result": {
         "object": obj["name"], "modifier": mod_name, "type": native, "applied": True,
-        "rolled_back": False, "atomic": True, "params": {},
+        "rolled_back": False, "atomic": True, "params": params.get("params") or {},
         "scene": {"changed": False, "before": "aaa", "after": "aaa"},
     }}
 
@@ -290,6 +294,46 @@ def modifier_param_result(params: dict) -> dict:
         "rolled_back": False, "atomic": True, "before": {}, "after": raw,
         "scene": {"changed": False, "before": "aaa", "after": "aaa"},
     }}
+
+def shading_result(params: dict) -> dict:
+    if paused():
+        return rejected("set_shading")
+    obj = find_object(params.get("name"))
+    if obj is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": f"场景里没有 {params.get('name')}"}}
+    if obj["type"] != "MESH":
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": f"{obj['type']} 不能改着色"}}
+    mode = str(params.get("mode") or "smooth").lower()
+    if mode not in ("smooth", "flat"):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "mode 必须是 smooth/flat"}}
+    angle = params.get("auto_smooth_angle")
+    if angle is not None and mode == "flat":
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": "mode=flat 与 auto_smooth_angle 互斥"}}
+    auto = {"method": "none", "angle_deg": None}
+    if angle is not None:
+        # 真桥接里自动平滑会落一个 Smooth by Angle（NODES）修改器，假桥接照样模拟
+        mod = next((item for item in obj["modifiers"]
+                    if item["name"] == "Smooth by Angle"), None)
+        if mod is None:
+            mod = {"name": "Smooth by Angle", "type": "NODES",
+                   "node_group": "Smooth by Angle"}
+            obj["modifiers"].append(mod)
+        auto = {"method": "modifier", "modifier": "Smooth by Angle",
+                "modifier_type": "NODES", "node_group": "Smooth by Angle",
+                "angle_deg": float(angle)}
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "set_shading", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "object": obj["name"], "mode": mode, "auto_smooth": auto,
+        "modifiers": list(obj["modifiers"]), "applied": True,
+        "rolled_back": False, "atomic": True,
+        "polygons_smooth": 6 if mode == "smooth" else 0, "polygons_total": 6,
+        "vertices": 8, "faces": 6,
+        "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+    }}
+
 
 # --frame-bytes 设成大于 0 时，把帧填充到这个体量，用来压 StreamReader 的行上限。
 FRAME_PAYLOAD = TINY_JPEG
@@ -460,6 +504,8 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 payload = {"id": request_id, **modifier_result(params)}
             elif op == "set_modifier_param":
                 payload = {"id": request_id, **modifier_param_result(params)}
+            elif op == "set_shading":
+                payload = {"id": request_id, **shading_result(params)}
             elif op == "save_blend":
                 payload = {"id": request_id, **output_result(params, ".blend", "save_blend")}
             elif op == "export_glb":

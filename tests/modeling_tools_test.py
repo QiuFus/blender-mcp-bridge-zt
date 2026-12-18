@@ -103,6 +103,9 @@ async def stage_paused() -> None:
                                                {"name": "Cube", "color": [1, 0, 0]})
             check("material_rejected_when_paused",
                   is_error(material) and "AI_PAUSED" in text_of(material), text_of(material)[:120])
+            shading = await session.call_tool("set_shading", {"name": "Cube", "mode": "smooth"})
+            check("set_shading_rejected_when_paused",
+                  is_error(shading) and "AI_PAUSED" in text_of(shading), text_of(shading)[:120])
 
 
 async def stage_running() -> None:
@@ -112,7 +115,8 @@ async def stage_running() -> None:
 
             tools = {tool.name for tool in (await session.list_tools()).tools}
             expected = {"open_blender", "create_primitive", "delete_object",
-                        "set_material_color", "add_modifier", "set_modifier_param"}
+                        "set_material_color", "add_modifier", "set_modifier_param",
+                        "set_shading"}
             check("tools_listed", expected <= tools, f"missing={sorted(expected - tools)}")
 
             created = await session.call_tool(
@@ -242,6 +246,77 @@ async def stage_running() -> None:
             check("set_modifier_param_missing_modifier",
                   is_error(missing_mod) and "NOT_FOUND" in text_of(missing_mod),
                   text_of(missing_mod)[:160])
+
+            ico = await session.call_tool(
+                "create_primitive",
+                {"type": "icosphere", "name": "P7_Ico", "params": {"subdivisions": 1}},
+            )
+            ico_payload = json.loads(text_of(ico)) if not is_error(ico) else {}
+            check("create_icosphere_params_passed",
+                  ico_payload.get("applied") is True
+                  and (ico_payload.get("params") or {}).get("subdivisions") == 1,
+                  text_of(ico)[:200])
+
+            circle = await session.call_tool(
+                "create_primitive",
+                {"type": "circle", "name": "P7_Circle",
+                 "params": {"vertices": 8, "fill": False}},
+            )
+            circle_payload = json.loads(text_of(circle)) if not is_error(circle) else {}
+            check("create_circle_params_passed",
+                  circle_payload.get("applied") is True
+                  and (circle_payload.get("params") or {}).get("vertices") == 8
+                  and (circle_payload.get("params") or {}).get("fill") is False,
+                  text_of(circle)[:200])
+
+            decimate = await session.call_tool(
+                "add_modifier",
+                {"name": "P7_Ico", "type": "decimate", "params": {"ratio": 0.1}},
+            )
+            decimate_payload = json.loads(text_of(decimate)) if not is_error(decimate) else {}
+            check("add_decimate",
+                  decimate_payload.get("applied") is True
+                  and decimate_payload.get("type") == "DECIMATE"
+                  and (decimate_payload.get("params") or {}).get("ratio") == 0.1,
+                  text_of(decimate)[:200])
+
+            bevel = await session.call_tool(
+                "add_modifier",
+                {"name": "P7_Circle", "type": "bevel",
+                 "params": {"width": 0.1, "segments": 2}},
+            )
+            bevel_payload = json.loads(text_of(bevel)) if not is_error(bevel) else {}
+            check("add_bevel",
+                  bevel_payload.get("applied") is True
+                  and bevel_payload.get("type") == "BEVEL"
+                  and (bevel_payload.get("params") or {}).get("width") == 0.1,
+                  text_of(bevel)[:200])
+
+            shading = await session.call_tool(
+                "set_shading",
+                {"name": "P7_Ico", "mode": "smooth", "auto_smooth_angle": 30},
+            )
+            shading_payload = json.loads(text_of(shading)) if not is_error(shading) else {}
+            check("set_shading_auto_smooth",
+                  shading_payload.get("mode") == "smooth"
+                  and (shading_payload.get("auto_smooth") or {}).get("method") == "modifier"
+                  and (shading_payload.get("auto_smooth") or {}).get("modifier") == "Smooth by Angle"
+                  and any(item.get("name") == "Smooth by Angle"
+                          for item in shading_payload.get("modifiers") or []),
+                  text_of(shading)[:260])
+
+            flat = await session.call_tool("set_shading", {"name": "P7_Ico", "mode": "flat"})
+            check("set_shading_flat", not is_error(flat)
+                  and json.loads(text_of(flat)).get("mode") == "flat",
+                  text_of(flat)[:160])
+
+            conflict = await session.call_tool(
+                "set_shading",
+                {"name": "P7_Ico", "mode": "flat", "auto_smooth_angle": 30},
+            )
+            check("set_shading_flat_with_angle_rejected",
+                  is_error(conflict) and "BAD_REQUEST" in text_of(conflict),
+                  text_of(conflict)[:200])
 
 
 async def run_stage(phase: str, stage) -> None:

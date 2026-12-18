@@ -25,7 +25,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.7.1**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.8.0**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -68,7 +68,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.7.1.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.8.0.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -118,11 +118,12 @@ python -m venv .venv
 | `get_pause_state` | 查询暂停相位、在飞的写操作数、最近一次写的结果 | 只读 |
 | `get_human_instructions` | 取走宿主页面输入的补充指令，**任何时刻可调**（取走即清空） | 只读 |
 | `set_object_transform` | 改一个对象的 location / rotation_euler / scale | 写（结构化，原子） |
-| `create_primitive` | 建 cube / sphere / cylinder / plane，重名报 `NAME_EXISTS` | 写（结构化，原子） |
+| `create_primitive` | 建 cube / sphere / cylinder / plane / cone / icosphere / circle，按类型开放参数（`params`），重名报 `NAME_EXISTS` | 写（结构化，原子） |
 | `delete_object` | 按名字删；相机/灯光要 `force=true` | 写（结构化，原子） |
 | `set_material_color` | 建/改材质并设 `diffuse_color`（Solid 模式看的就是它） | 写（结构化，原子） |
-| `add_modifier` | 加修改器：subsurf / mirror / array，可带初始参数 | 写（结构化，原子） |
+| `add_modifier` | 加修改器：subsurf / mirror / array / decimate / bevel，可带初始参数 | 写（结构化，原子） |
 | `set_modifier_param` | 改修改器参数，键名用 Blender 原生名 | 写（结构化，原子） |
+| `set_shading` | 切 smooth / flat；给 `auto_smooth_angle` 时加一个 `Smooth by Angle` 修改器（5.3.1 实测） | 写（结构化，原子） |
 | `save_blend` | 另存为 `.blend`，**受白名单约束**，返回绝对路径与大小。存盘**不算场景变化**，`scene.changed` 仍是 `false`，是否落盘看 `path` 与 `bytes` | 写盘 |
 | `export_glb` | 导出 `.glb`（只导选中或整个场景），**受白名单约束**。同上，不产生 `scene.changed` | 写盘 |
 | `execute_blender_code` | 执行任意 Python，**默认关闭** | 写（高风险） |
@@ -131,10 +132,26 @@ python -m venv .venv
 
 ## 建模工具怎么用
 
-四个建模工具都走同一套规矩：**暂停期间拒绝（`AI_PAUSED`）、不设超时、先校验再落地、失败还原、
+六个建模工具都走同一套规矩：**暂停期间拒绝（`AI_PAUSED`）、不设超时、先校验再落地、失败还原、
 结果里带 `scene.changed`**。几个刻意的选择：
 
 - `create_primitive` 重名**报错**，不静默改成 `Cube.001` —— 后面按名字找对象时会找不到，比报错难查。
+- `create_primitive` 支持 7 种图元，参数走 `params`（不传就用默认值，**默认值等于 0.7.1 的旧行为**，
+  所以旧调用结果不变）：cube `size`；sphere `segments=32/rings=16/radius`；cylinder
+  `vertices=32/radius/depth`；plane `x_segments=1/y_segments=1/size`；cone
+  `vertices=32/radius1/radius2=0/depth`；icosphere `subdivisions=2/radius`；circle
+  `vertices=32/radius/fill=true`。计数边界 `3≤vertices/segments≤256`、`2≤rings≤128`、
+  `1≤subdivisions≤6`，越界一律 `BAD_REQUEST` 并回显实际收到的值（不静默夹到边界）。
+  低多边形多面体就用 `icosphere(subdivisions=1)`（12 顶点 / 20 面）或再叠 decimate。
+- `add_modifier` / `set_modifier_param` 开放细分（`SUBSURF`）、镜像（`MIRROR`）、阵列（`ARRAY`）、
+  减面（`DECIMATE`）、倒角（`BEVEL`）的常用属性，键名就是 Blender 原生名
+  （`levels`、`count`、`use_axis`、`ratio`、`width`…），不认识的键直接报错并列出可用项。
+  `decimate_type` 对外收 `COLLAPSE / PLANAR / UNSUBDIV`，5.3.1 原生值为
+  `COLLAPSE / UNSUBDIV / DISSOLVE`，`PLANAR` 会映射成 `DISSOLVE`（返回里报原生值）；
+  `bevel` 的 `angle_limit` 用**度**（内部转弧度），`limit_method` 的 `VCOORD` 映射成 `VGROUP`。
+- `set_shading` 的自动平滑在 5.3.1 里落的是修改器：它会给对象加一个
+  **`Smooth by Angle`（NODES）**，角度在 node_group 的 `Input_1` 上；重复设置复用同一个。
+  返回的 `auto_smooth.method="modifier"` 与 `modifiers` 列表如实反映它（用户和后续工具都看得见）。
 - `delete_object` 删相机/灯光要显式 `force=true`：删掉相机，抓帧和渲染就直接废了。
   另外**删对象不删材质**：`obj.data.materials` 里的材质数据块会留在 `bpy.data.materials` 里
   （可能被别的对象共用，贸然删会连带弄坏别人）—— 想清干净得自己用 `execute_blender_code`
@@ -143,8 +160,6 @@ python -m venv .venv
   **不是**节点里的 Base Color；只改节点在 Solid 下什么都看不见。
   材质**按名字复用**：先查 `bpy.data.materials`，有就把槽绑到那个已有数据块，没有才新建 ——
   否则同名第二次会悄悄多出 `验收蓝_zt.001`、`.002`。返回里 `created` / `reused` 说明这次是新建还是复用。
-- `add_modifier` / `set_modifier_param` 只开放细分（`SUBSURF`）、镜像（`MIRROR`）、阵列（`ARRAY`）
-  的常用属性，键名就是 Blender 原生名（`levels`、`count`、`use_axis`…），不认识的键直接报错并列出可用项。
 - `set_modifier_param` 的 `modifier` 要填**修改器自己的名字**（默认是类型的首字母大写形式，
   如 `Subsurf`），不是类型名（`subsurf` / `Subdivision`）。名字填错会回 `NOT_FOUND`，
   报错正文里直接给出「现有：['Subsurf']」，照抄即可：
@@ -218,10 +233,10 @@ python -m venv .venv
   {
     "filepath": "…\\低多边形树_九种_v1.blend", "filepath_matches": true,
     "object_count": 31, "objects": ["…"], "objects_truncated": false,
-    "dirty": false, "dirty_source": "none", "addon_version": "0.7.1", "blender_version": "5.3.1",
+    "dirty": false, "dirty_source": "none", "addon_version": "0.8.0", "blender_version": "5.3.1",
     "pump": {"timer_registered": true, "timer_interval": 0.02, "server_running": true},
     "self_check": {"ok": true, "filepath_matches": true, "objects_readable": 31,
-                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.7.1"}
+                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.8.0"}
   }
   ```
 

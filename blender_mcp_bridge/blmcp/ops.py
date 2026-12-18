@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import math
 import os
 import time
 from typing import Any, Callable
@@ -16,7 +17,7 @@ import bpy
 
 from . import capture, fingerprint, paths, protocol, state
 
-ADDON_VERSION = "0.7.1"
+ADDON_VERSION = "0.8.0"
 
 # ---- dirty 的两本账 -------------------------------------------------------
 # 所有写操作走 bmesh / 属性直赋，**绕过 undo 系统**，所以 `bpy.data.is_dirty` 一直是 False
@@ -301,16 +302,52 @@ def op_set_object_transform(params: dict) -> dict:
 # 这些 op 全部登记在 protocol.WRITE_OPS 里：暂停期间被拒、不设超时、进主线程队列。
 # 每个都是「先全量校验 → 再落地 → 失败按旧值/新对象还原 → 指纹验收」，不留半截。
 
-PRIMITIVES = ("cube", "sphere", "cylinder", "plane")
+PRIMITIVES = ("cube", "sphere", "cylinder", "plane", "cone", "icosphere", "circle")
+
+# 每种图元开放哪些参数（键用 bmesh 的原生参数名），以及不传时的默认值。
+# **默认值必须等于 0.7.1 的硬编码值**：不传 params 的旧调用结果逐字节可比。
+PRIMITIVE_PARAMS: dict[str, dict[str, str]] = {
+    "cube": {"size": "float_positive"},
+    "sphere": {"segments": "int", "rings": "int", "radius": "float_positive"},
+    "cylinder": {"vertices": "int", "radius": "float_positive", "depth": "float_positive"},
+    "plane": {"x_segments": "int", "y_segments": "int", "size": "float_positive"},
+    "cone": {"vertices": "int", "radius1": "float_positive",
+             "radius2": "float_nonneg", "depth": "float_positive"},
+    "icosphere": {"subdivisions": "int", "radius": "float_positive"},
+    "circle": {"vertices": "int", "radius": "float_positive", "fill": "bool"},
+}
+
+PRIMITIVE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "cube": {"size": 2.0},
+    "sphere": {"segments": 32, "rings": 16, "radius": 1.0},
+    "cylinder": {"vertices": 32, "radius": 1.0, "depth": 2.0},
+    "plane": {"x_segments": 1, "y_segments": 1, "size": 1.0},
+    "cone": {"vertices": 32, "radius1": 1.0, "radius2": 0.0, "depth": 2.0},
+    "icosphere": {"subdivisions": 2, "radius": 1.0},
+    "circle": {"vertices": 32, "radius": 1.0, "fill": True},
+}
+
+# 计数类参数的硬边界（越界拒绝并回显收到的值，不静默夹到边界）。
+PRIMITIVE_RANGES: dict[str, tuple[int, int]] = {
+    "vertices": (3, 256),
+    "segments": (3, 256),
+    "rings": (2, 128),
+    "subdivisions": (1, 6),
+    "x_segments": (1, 256),
+    "y_segments": (1, 256),
+}
 
 MODIFIER_TYPES = {
     "subsurf": "SUBSURF",
     "subdivision": "SUBSURF",
     "mirror": "MIRROR",
     "array": "ARRAY",
+    "decimate": "DECIMATE",
+    "bevel": "BEVEL",
 }
 
-# 只开放这三个修改器里真正常用的原生属性名，键名就是 Blender 的 property 名。
+# 只开放这几个修改器里真正常用的原生属性名，键名就是 Blender 的 property 名。
+# 白名单式写法不变：不开放任意属性透传，那等于把整张 modifier 面暴露给模型。
 MODIFIER_PARAMS: dict[str, dict[str, str]] = {
     "SUBSURF": {
         "levels": "int",
@@ -331,7 +368,31 @@ MODIFIER_PARAMS: dict[str, dict[str, str]] = {
         "use_constant_offset": "bool",
         "constant_offset_displace": "vec3",
     },
+    "DECIMATE": {
+        "ratio": "ratio",
+        "decimate_type": "enum",
+    },
+    "BEVEL": {
+        "width": "float_positive",
+        "segments": "int",
+        "limit_method": "enum",
+        "angle_limit": "angle_deg",
+    },
 }
+
+# 枚举参数的可选值全部按 Blender 5.3.1 的实测取值写死。
+MODIFIER_ENUMS: dict[str, tuple[str, ...]] = {
+    "decimate_type": ("COLLAPSE", "UNSUBDIV", "DISSOLVE"),
+    "limit_method": ("NONE", "ANGLE", "WEIGHT", "VGROUP"),
+}
+
+# 上游习惯叫法与 5.3.1 原生取值不一致的，在这里做别名映射（对外仍报原生值）。
+# PLANAR 是 4.x 的旧名，5.3.1 的 dissolve 就是它；VCOORD 同理对应现在的 VGROUP。
+MODIFIER_ENUM_ALIASES: dict[str, dict[str, str]] = {
+    "decimate_type": {"PLANAR": "DISSOLVE"},
+    "limit_method": {"VCOORD": "VGROUP"},
+}
+
 
 
 def _require_object(params: dict, op: str):
@@ -356,7 +417,89 @@ def _remove_object_quietly(obj) -> bool:
         return False
 
 
-def _build_primitive_mesh(kind: str, name: str):
+def _range_text(key: str, low: float, high: float) -> str:
+    return f"要求 ≥ {low} 且 ≤ {high}"
+
+
+def _number(key: str, raw: Any, *, positive: bool, nonneg: bool = False) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"{key} 必须是数字（收到 {raw!r}）", parameter=key, received=raw
+        )
+    value = float(raw)
+    if not math.isfinite(value):
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"{key} 必须是有限数字（收到 {raw!r}）", parameter=key, received=raw
+        )
+    if positive and value <= 0:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"{key} 必须 > 0（收到 {raw!r}）", parameter=key, received=raw
+        )
+    if nonneg and value < 0:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"{key} 必须 ≥ 0（收到 {raw!r}）", parameter=key, received=raw
+        )
+    return value
+
+
+def _integer(key: str, raw: Any, low: int, high: int) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"{key} 必须是整数（收到 {raw!r}）", parameter=key, received=raw
+        )
+    value = float(raw)
+    if not math.isfinite(value) or not value.is_integer():
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"{key} 必须是整数（收到 {raw!r}）", parameter=key, received=raw
+        )
+    integer = int(value)
+    if not low <= integer <= high:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"{key} 超出范围（收到 {raw!r}；{_range_text(key, low, high)}）",
+            parameter=key, received=raw,
+        )
+    return integer
+
+
+def _read_primitive_params(kind: str, raw: Any) -> dict:
+    """校验并补全图元参数；返回的 dict 键齐全，直接交给 bmesh 用。
+
+    未知键直接拒绝（不猜、不透传）；越界一律 BAD_REQUEST 并回显实际收到的值。
+    """
+    specs = PRIMITIVE_PARAMS[kind]
+    defaults = PRIMITIVE_DEFAULTS[kind]
+    if raw is None:
+        return dict(defaults)
+    if not isinstance(raw, dict):
+        raise protocol.BridgeError("BAD_REQUEST", "params 必须是对象（键用参数名）")
+    unknown = [key for key in raw if key not in specs]
+    if unknown:
+        raise protocol.BridgeError(
+            "BAD_REQUEST",
+            f"{kind} 不支持这些参数：{unknown}；可用：{sorted(specs)}",
+            parameter=unknown[0], received=raw[unknown[0]], supported=sorted(specs),
+        )
+    result = {}
+    for key, default in defaults.items():
+        value = raw.get(key, default)
+        spec = specs[key]
+        if spec == "bool":
+            if not isinstance(value, bool):
+                raise protocol.BridgeError(
+                    "BAD_REQUEST", f"{key} 必须是 true/false（收到 {value!r}）",
+                    parameter=key, received=value,
+                )
+            result[key] = value
+        elif spec == "int":
+            low, high = PRIMITIVE_RANGES[key]
+            result[key] = _integer(key, value, low, high)
+        elif spec in ("float_positive", "float_nonneg"):
+            result[key] = _number(key, value, positive=spec == "float_positive",
+                                  nonneg=spec == "float_nonneg")
+    return result
+
+
+def _build_primitive_mesh(kind: str, name: str, spec: dict):
     """用 bmesh 建几何体，**不走 bpy.ops**。
 
     实测：`bpy.ops.mesh.primitive_*_add` 在后台模式（`blender -b`）里会卡住不返回，
@@ -369,14 +512,28 @@ def _build_primitive_mesh(kind: str, name: str):
     bm = bmesh.new()
     try:
         if kind == "cube":
-            bmesh.ops.create_cube(bm, size=2.0)
+            bmesh.ops.create_cube(bm, size=spec["size"])
         elif kind == "sphere":
-            bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=1.0)
+            bmesh.ops.create_uvsphere(bm, u_segments=spec["segments"],
+                                     v_segments=spec["rings"], radius=spec["radius"])
         elif kind == "cylinder":
-            bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=32,
-                                 radius1=1.0, radius2=1.0, depth=2.0)
+            # 沿用 0.7.1：上下同径的圆柱 = 两端封盖、封盖用 n-gon。
+            bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False,
+                                  segments=spec["vertices"], radius1=spec["radius"],
+                                  radius2=spec["radius"], depth=spec["depth"])
         elif kind == "plane":
-            bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=1.0)
+            bmesh.ops.create_grid(bm, x_segments=spec["x_segments"],
+                                  y_segments=spec["y_segments"], size=spec["size"])
+        elif kind == "cone":
+            bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False,
+                                  segments=spec["vertices"], radius1=spec["radius1"],
+                                  radius2=spec["radius2"], depth=spec["depth"])
+        elif kind == "icosphere":
+            bmesh.ops.create_icosphere(bm, subdivisions=spec["subdivisions"],
+                                       radius=spec["radius"])
+        elif kind == "circle":
+            bmesh.ops.create_circle(bm, cap_ends=spec["fill"], cap_tris=False,
+                                    segments=spec["vertices"], radius=spec["radius"])
         else:  # 理论上到不了，PRIMITIVES 已经校验过
             raise ValueError(f"未知几何体：{kind}")
         bm.to_mesh(mesh)
@@ -416,11 +573,12 @@ def op_create_primitive(params: dict) -> dict:
     scale = _read_triplet(params, "scale") or (1.0, 1.0, 1.0)
     if any(abs(v) < 1e-9 for v in scale):
         raise protocol.BridgeError("BAD_REQUEST", "scale 的任一分量不能为 0，否则物体被压成零厚度")
+    spec = _read_primitive_params(kind, params.get("params"))
 
     before_fp = fingerprint.scene_fingerprint()
     obj = None
     try:
-        mesh = _build_primitive_mesh(kind, name)
+        mesh = _build_primitive_mesh(kind, name, spec)
         obj = bpy.data.objects.new(name, mesh)
         bpy.context.scene.collection.objects.link(obj)
         obj.location = location
@@ -456,6 +614,9 @@ def op_create_primitive(params: dict) -> dict:
         "scale": _vec(obj.scale),
         "dimensions": _vec(obj.dimensions),
         "vertices": len(obj.data.vertices) if getattr(obj, "data", None) else 0,
+        "edges": len(obj.data.edges) if getattr(obj, "data", None) else 0,
+        "faces": len(obj.data.polygons) if getattr(obj, "data", None) else 0,
+        "params": spec,
         **_write_epilogue(),
         "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
     }
@@ -626,20 +787,26 @@ def _resolve_modifier_type(raw: Any) -> str:
     if native not in MODIFIER_PARAMS:
         raise protocol.BridgeError(
             "BAD_REQUEST",
-            f"只支持 {sorted(MODIFIER_PARAMS)}（细分/镜像/阵列），收到 {raw!r}",
+            f"只支持 {sorted(MODIFIER_PARAMS)}（细分/镜像/阵列/减面/倒角），收到 {raw!r}",
         )
     return native
 
 
 def _modifier_params_snapshot(mod) -> dict:
-    """把该类型开放的那几个原生属性读出来，方便调用方知道当前值。"""
+    """把该类型开放的那几个原生属性读出来，方便调用方知道当前值。
+
+    角度类（`angle_limit`）的属性是弧度，对外一律报度；其余按属性原样。
+    """
+    specs = MODIFIER_PARAMS.get(mod.type, {})
     result = {}
-    for key in MODIFIER_PARAMS.get(mod.type, {}):
+    for key, kind in specs.items():
         try:
             value = getattr(mod, key)
         except AttributeError:
             continue
-        if hasattr(value, "__len__") and not isinstance(value, str):
+        if kind == "angle_deg":
+            result[key] = round(math.degrees(float(value)), 4)
+        elif hasattr(value, "__len__") and not isinstance(value, str):
             result[key] = [bool(v) if isinstance(v, bool) else round(float(v), 6) for v in value]
         elif isinstance(value, bool):
             result[key] = value
@@ -682,7 +849,8 @@ def op_add_modifier(params: dict) -> dict:
                 restored = False
         code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
         message = exc.message if isinstance(exc, protocol.BridgeError) else f"{type(exc).__name__}: {exc}"
-        _fail_write(code, message, before_fp, restored, object=obj.name)
+        details = dict(exc.extra) if isinstance(exc, protocol.BridgeError) else {}
+        _fail_write(code, message, before_fp, restored, object=obj.name, **details)
 
     state.set_last_agent_object(obj.name)
     return {
@@ -698,13 +866,61 @@ def op_add_modifier(params: dict) -> dict:
     }
 
 
-def _cast_param(key: str, kind: str, raw: Any):
+def _cast_param(mod_type: str, key: str, kind: str, raw: Any):
     if kind == "bool":
         return bool(raw)
     if kind == "int":
-        return int(raw)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"{key} 必须是整数（收到 {raw!r}）", parameter=key, received=raw
+            )
+        if not math.isfinite(float(raw)) or not float(raw).is_integer():
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"{key} 必须是整数（收到 {raw!r}）", parameter=key, received=raw
+            )
+        value = int(raw)
+        if key == "segments" and not 1 <= value <= 1000:
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"segments 超出范围（收到 {raw!r}；{_range_text(key, 1, 1000)}）",
+                parameter=key, received=raw,
+            )
+        return value
     if kind == "float":
         return float(raw)
+    if kind in ("float_positive", "ratio", "angle_deg"):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"{key} 必须是数字（收到 {raw!r}）", parameter=key, received=raw
+            )
+        value = float(raw)
+        if kind == "float_positive" and value <= 0:
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"{key} 必须 > 0（收到 {raw!r}）", parameter=key, received=raw
+            )
+        if kind == "ratio" and not 0 < value <= 1:
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"ratio 超出范围（收到 {raw!r}；要求 0 < ratio ≤ 1）",
+                parameter=key, received=raw,
+            )
+        if kind == "angle_deg":
+            if not 0 < value <= 180:
+                raise protocol.BridgeError(
+                    "BAD_REQUEST", f"angle_limit 超出范围（收到 {raw!r}；要求 0 < angle ≤ 180 度）",
+                    parameter=key, received=raw,
+                )
+            return math.radians(value)
+        return value
+    if kind == "enum":
+        allowed = MODIFIER_ENUMS[key]
+        text = str(raw or "").strip().upper()
+        text = MODIFIER_ENUM_ALIASES.get(key, {}).get(text, text)
+        if text not in allowed:
+            raise protocol.BridgeError(
+                "BAD_REQUEST",
+                f"{key} 必须是 {list(allowed)} 之一（收到 {raw!r}）",
+                parameter=key, received=raw,
+            )
+        return text
     if kind in ("vec3", "vec3bool"):
         if not isinstance(raw, (list, tuple)) or len(raw) != 3:
             raise protocol.BridgeError("BAD_REQUEST", f"{key} 必须是 3 个元素的数组")
@@ -724,12 +940,12 @@ def _apply_modifier_params(mod, params: dict) -> dict:
         raise protocol.BridgeError(
             "BAD_REQUEST",
             f"{mod.type} 不支持这些参数：{unknown}；可用：{sorted(specs)}",
-            supported=sorted(specs),
+            parameter=unknown[0], received=params[unknown[0]], supported=sorted(specs),
         )
     before = {}
     for key, raw in params.items():
         kind = specs[key]
-        value = _cast_param(key, kind, raw)
+        value = _cast_param(mod.type, key, kind, raw)
         current = getattr(mod, key)
         before[key] = (
             [bool(v) if isinstance(v, bool) else float(v) for v in current]
@@ -770,7 +986,8 @@ def op_set_modifier_param(params: dict) -> dict:
                 restored = False
         code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
         message = exc.message if isinstance(exc, protocol.BridgeError) else f"{type(exc).__name__}: {exc}"
-        _fail_write(code, message, before_fp, restored, object=obj.name, modifier=mod.name)
+        details = dict(exc.extra) if isinstance(exc, protocol.BridgeError) else {}
+        _fail_write(code, message, before_fp, restored, object=obj.name, modifier=mod.name, **details)
 
     state.set_last_agent_object(obj.name)
     return {
@@ -782,6 +999,129 @@ def op_set_modifier_param(params: dict) -> dict:
         "atomic": True,
         "before": before,
         "after": _modifier_params_snapshot(mod),
+        **_write_epilogue(),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
+def _modifiers_snapshot(obj) -> list[dict]:
+    """对象修改器列表的实况（名字/类型/是否启用），让调用方看见自动平滑落了什么。"""
+    result = []
+    for mod in obj.modifiers:
+        item = {"name": mod.name, "type": mod.type,
+                "show_viewport": bool(mod.show_viewport)}
+        node_group = getattr(mod, "node_group", None)
+        if node_group is not None:
+            item["node_group"] = node_group.name
+        result.append(item)
+    return result
+
+
+def _select_only(obj) -> None:
+    """把选择集清干净只留目标并设为 active —— 给需要上下文的着色算子用。"""
+    view_layer = bpy.context.view_layer
+    if view_layer is None:
+        return
+    for other in view_layer.objects:
+        other.select_set(False)
+    obj.select_set(True)
+    view_layer.objects.active = obj
+
+
+def op_set_shading(params: dict) -> dict:
+    """切 smooth/flat；给了 auto_smooth_angle 就上自动平滑。
+
+    实测（5.3.1）：自动平滑**不是算子标记，而是一个 `Smooth by Angle`（NODES）修改器**。
+    `bpy.ops.object.shade_auto_smooth(angle=…)` 会把它加到对象修改器列表里（重复调用复用同一个），
+    角度存在 node_group 的 `Input_1` 上；`shade_smooth_by_angle` 则是把角度烘进 mesh 的
+    sharp_edge 属性、不落修改器 —— 所以这里走前者，并在返回里如实列出修改器。
+    """
+    obj = _require_object(params, "set_shading")
+    if obj.type != "MESH":
+        raise protocol.BridgeError("BAD_REQUEST", f"{obj.name} 是 {obj.type}，只有 MESH 能改着色")
+    raw_mode = params.get("mode", "smooth")
+    mode = str(raw_mode or "").strip().lower()
+    if mode not in ("smooth", "flat"):
+        raise protocol.BridgeError("BAD_REQUEST", f"mode 必须是 smooth 或 flat，收到 {raw_mode!r}")
+    angle = params.get("auto_smooth_angle")
+    if angle is not None:
+        if mode == "flat":
+            raise protocol.BridgeError(
+                "BAD_REQUEST", "mode=flat 与 auto_smooth_angle 互斥：自动平滑只对 smooth 有意义"
+            )
+        if isinstance(angle, bool) or not isinstance(angle, (int, float)):
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"auto_smooth_angle 必须是数字（收到 {angle!r}）",
+                parameter="auto_smooth_angle", received=angle,
+            )
+        angle = float(angle)
+        if not 0 < angle <= 180:
+            raise protocol.BridgeError(
+                "BAD_REQUEST",
+                f"auto_smooth_angle 超出范围（收到 {angle!r}；要求 0 < 角度 ≤ 180 度）",
+                parameter="auto_smooth_angle", received=angle,
+            )
+
+    mesh = obj.data
+    before_fp = fingerprint.scene_fingerprint()
+    old_smooth = [bool(poly.use_smooth) for poly in mesh.polygons]
+    old_modifiers = [mod.name for mod in obj.modifiers]
+    auto_info = {"method": "none", "angle_deg": None}
+    try:
+        mesh.polygons.foreach_set("use_smooth", [mode == "smooth"] * len(mesh.polygons))
+        mesh.update()
+        if angle is not None:
+            _select_only(obj)
+            result = bpy.ops.object.shade_auto_smooth(angle=math.radians(angle))
+            if "FINISHED" not in result:
+                raise protocol.BridgeError(
+                    "WRITE_FAILED", f"shade_auto_smooth 没有成功（返回 {result}）"
+                )
+            mod = next((item for item in obj.modifiers
+                        if item.name == "Smooth by Angle" and item.type == "NODES"), None)
+            if mod is None:
+                raise protocol.BridgeError(
+                    "WRITE_FAILED",
+                    f"shade_auto_smooth 返回成功，但 {obj.name} 上没有 Smooth by Angle 修改器",
+                    modifiers=[item.name for item in obj.modifiers],
+                )
+            auto_info = {
+                "method": "modifier",
+                "modifier": mod.name,
+                "modifier_type": mod.type,
+                "node_group": getattr(getattr(mod, "node_group", None), "name", None),
+                "angle_deg": round(angle, 4),
+            }
+        _refresh_view()
+    except BaseException as exc:  # noqa: BLE001
+        restored = True
+        try:
+            mesh.polygons.foreach_set("use_smooth", old_smooth)
+            mesh.update()
+            for mod in [item for item in obj.modifiers if item.name not in old_modifiers]:
+                obj.modifiers.remove(mod)
+            _refresh_view()
+        except Exception:  # noqa: BLE001
+            restored = False
+        code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
+        message = exc.message if isinstance(exc, protocol.BridgeError) else f"{type(exc).__name__}: {exc}"
+        details = dict(exc.extra) if isinstance(exc, protocol.BridgeError) else {}
+        _fail_write(code, message, before_fp, restored, object=obj.name, **details)
+
+    state.set_last_agent_object(obj.name)
+    smooth_count = sum(1 for poly in mesh.polygons if poly.use_smooth)
+    return {
+        "object": obj.name,
+        "mode": mode,
+        "auto_smooth": auto_info,
+        "modifiers": _modifiers_snapshot(obj),
+        "polygons_smooth": smooth_count,
+        "polygons_total": len(mesh.polygons),
+        "vertices": len(mesh.vertices),
+        "faces": len(mesh.polygons),
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
         **_write_epilogue(),
         "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
     }
@@ -1133,6 +1473,7 @@ OPS: dict[str, Callable[[dict], Any]] = {
     protocol.OP_SET_MATERIAL_COLOR: op_set_material_color,
     protocol.OP_ADD_MODIFIER: op_add_modifier,
     protocol.OP_SET_MODIFIER_PARAM: op_set_modifier_param,
+    protocol.OP_SET_SHADING: op_set_shading,
     protocol.OP_SAVE_BLEND: op_save_blend,
     protocol.OP_EXPORT_GLB: op_export_glb,
     protocol.OP_OPEN_BLEND: op_open_blend,

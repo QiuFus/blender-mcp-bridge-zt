@@ -25,6 +25,7 @@ OP_DELETE_OBJECT = "delete_object"
 OP_SET_MATERIAL_COLOR = "set_material_color"
 OP_ADD_MODIFIER = "add_modifier"
 OP_SET_MODIFIER_PARAM = "set_modifier_param"
+OP_SET_SHADING = "set_shading"
 OP_SAVE_BLEND = "save_blend"
 OP_EXPORT_GLB = "export_glb"
 OP_OPEN_BLEND = "open_blend"
@@ -41,6 +42,7 @@ WRITE_OPS = frozenset(
         OP_SET_MATERIAL_COLOR,
         OP_ADD_MODIFIER,
         OP_SET_MODIFIER_PARAM,
+        OP_SET_SHADING,
     OP_SAVE_BLEND,
     OP_EXPORT_GLB,
     # 装载文件把 bpy.data 整个换掉，等于一次彻底的写：暂停期间必须拒

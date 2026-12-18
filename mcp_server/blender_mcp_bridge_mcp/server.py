@@ -51,7 +51,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.7.1")
+mcp = MCPServer("blender-mcp-bridge", version="0.8.0")
 
 HUMAN_HINT = "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
 HUMAN_MUST_CALL = "get_human_instructions"
@@ -478,22 +478,32 @@ async def create_primitive(
     location: list[float] | None = None,
     scale: list[float] | None = None,
     rotation: list[float] | None = None,
+    params: dict | None = None,
 ) -> str:
-    """新建一个基础几何体：type 取 cube / sphere / cylinder / plane。
+    """新建一个基础几何体：type 取 cube / sphere / cylinder / plane / cone / icosphere / circle。
+
+    每种类型开放的参数（不传就用默认值，默认值等于 0.7.1 的旧行为）：
+      cube: size；sphere: segments=32, rings=16, radius；cylinder: vertices=32, radius, depth；
+      plane: x_segments=1, y_segments=1, size；cone: vertices=32, radius1=1, radius2=0, depth；
+      icosphere: subdivisions=2, radius；circle: vertices=32, radius, fill=true。
+    边界：3≤vertices/segments≤256、2≤rings≤128、1≤subdivisions≤6、1≤x/y_segments≤256、
+    长度类 >0（radius2 可为 0）。越界一律 BAD_REQUEST 并回显实际收到的值。
 
     重名直接报 NAME_EXISTS（不会静默改成 .001）。失败会把新建的对象删掉，
     返回里 applied / rolled_back / atomic / scene.changed 说明到底改没改。
     暂停期间会被拒绝（AI_PAUSED）。
     """
     await _enter("create_primitive", write=True)
-    params: dict = {"type": type, "name": name}
+    payload: dict = {"type": type, "name": name}
     if location is not None:
-        params["location"] = list(location)
+        payload["location"] = list(location)
     if scale is not None:
-        params["scale"] = list(scale)
+        payload["scale"] = list(scale)
     if rotation is not None:
-        params["rotation"] = list(rotation)
-    result = await _call_detailed("create_primitive", params)
+        payload["rotation"] = list(rotation)
+    if params is not None:
+        payload["params"] = params
+    result = await _call_detailed("create_primitive", payload)
     GATE.clear_sync_requirement()
     return _dumps(result)
 
@@ -533,9 +543,14 @@ async def add_modifier(
     modifier_name: str = "",
     params: dict | None = None,
 ) -> str:
-    """给对象加修改器：type 取 subsurf（细分）/ mirror（镜像）/ array（阵列）。
+    """给对象加修改器：type 取 subsurf（细分）/ mirror（镜像）/ array（阵列）/
+    decimate（减面）/ bevel（倒角）。
 
-    params 里直接用 Blender 原生属性名（如 levels、count、use_axis），只开放常用几个。
+    params 里直接用 Blender 原生属性名，只开放常用几个：
+      decimate: ratio（0<ratio≤1）、decimate_type（COLLAPSE / PLANAR / UNSUBDIV）
+      bevel: width、segments、limit_method（NONE / ANGLE / WEIGHT / VGROUP）、angle_limit（度）
+    5.3.1 的原生枚举里没有 PLANAR（对应 DISSOLVE），传 PLANAR 会映射成 DISSOLVE；
+    limit_method 的 VCOORD 同样映射成 VGROUP。返回的 params 一律是原生值。
     """
     await _enter("add_modifier", write=True)
     payload: dict = {"name": name, "type": type}
@@ -555,6 +570,29 @@ async def set_modifier_param(name: str, modifier: str, params: dict) -> str:
     result = await _call_detailed(
         "set_modifier_param", {"name": name, "modifier": modifier, "params": params}
     )
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def set_shading(
+    name: str,
+    mode: str = "smooth",
+    auto_smooth_angle: float | None = None,
+) -> str:
+    """切对象的 smooth / flat 着色；给了 auto_smooth_angle（度，0<角度≤180）就上自动平滑。
+
+    实测（Blender 5.3.1）：自动平滑**不是算子标记，而是往对象上加一个
+    `Smooth by Angle`（NODES）修改器**，角度存在 node_group 的 `Input_1` 上；
+    重复设置会复用同一个修改器。返回里 auto_smooth.method="modifier"、modifier 名与
+    类型，并在 modifiers 列表里如实列出它（后续 set_modifier_param / 用户都能看见）。
+    mode=flat 与 auto_smooth_angle 互斥（BAD_REQUEST）。暂停期间会被拒绝。
+    """
+    await _enter("set_shading", write=True)
+    payload: dict = {"name": name, "mode": mode}
+    if auto_smooth_angle is not None:
+        payload["auto_smooth_angle"] = float(auto_smooth_angle)
+    result = await _call_detailed("set_shading", payload)
     GATE.clear_sync_requirement()
     return _dumps(result)
 

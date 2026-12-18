@@ -304,3 +304,38 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
 - **`_probe_open_state` 是同步 socket 探针**，独立于 `BridgeClient`（那时 asyncio 循环还没起来），
   它返回 `matches_request`（不是 `filepath_matches`），别把插件 op 与启动器探针的键名混用。
 - 端口：open_blend 自检 8820/8821，冷启动 8816/8817，GUI 8815（都不撞用户的 8765/8766）。
+
+## 图元 / 修改器 / 着色（阶段 7 批 A 实测，0.8.0）
+
+- **自动平滑在 5.3.1 不是算子标记，是修改器**。三种调用实测：
+  - `bpy.ops.object.shade_auto_smooth(angle=…)` → `{'FINISHED'}`，往对象上加一个
+    **`Smooth by Angle`（type=`NODES`）** 修改器，`node_group` 同名 `GeometryNodeTree`，
+    角度输入标识 `Input_1`（interface 输入项：`Mesh/Input_0`、`Angle/Input_1`、
+    `Ignore Sharpness/Socket_1`）；**重复调用复用同一个，不会叠第二个**。
+  - `bpy.ops.object.shade_smooth_by_angle(angle=…)` → `FINISHED` 但**不加修改器**，把角度烘成
+    mesh 的 `sharp_edge` 属性（4.1+ 的行为），顶点仍全 smooth。
+  - `bpy.ops.object.shade_flat()` → `use_smooth` 全 False，并加 `sharp_face` 属性。
+  所以 `set_shading` 的自动平滑走 `shade_auto_smooth`，返回 `auto_smooth.method="modifier"`，
+  并在 `modifiers` 里如实列出 `Smooth by Angle`——它会出现在用户的修改器列表里，不是隐形的。
+  需要上下文：调用前 `_select_only()` 清选择集、把目标设 active。
+- **decimate 的原生枚举与上游口径不一致**：5.3.1 `DecimateModifier.decimate_type` 实际值是
+  `COLLAPSE / UNSUBDIV / DISSOLVE`（**没有 `PLANAR`**，那是 4.x 旧名）。对外仍收
+  `COLLAPSE / PLANAR / UNSUBDIV`，`PLANAR` 由 `MODIFIER_ENUM_ALIASES` 映射成 `DISSOLVE`，
+  返回快照报原生值 `DISSOLVE`。`ratio` hard 0..1，校验 `0<ratio≤1`（`ratio=1.5` 报 `BAD_REQUEST`）。
+- **bevel 的原生属性**：`BevelModifier.limit_method` 实际枚举 `NONE / ANGLE / WEIGHT / VGROUP`
+  （**不是 `VCOORD`**，别名映射成 `VGROUP`）；`width` 默认 0.1、`segments` 默认 1（hard 1..1000）、
+  `angle_limit` **属性是弧度**（hard 0..π）。所以对外 `angle_limit` 用**度**（0<角度≤180），
+  内部 `math.radians`，快照再 `math.degrees` 转回（round 4 位，30° 读回 `30.0`）。
+- **图元默认值必须逐字节可比**：`PRIMITIVE_DEFAULTS` 写死 0.7.1 的硬编码值（cube size 2.0；
+  sphere 32/16/1；cylinder 32/1/2 且 `cap_ends=True, cap_tris=False`；plane 1/1/1；
+  cone 32/1/0/2；icosphere 2/1；circle 32/1/fill True）。`geometry_test.py` 用真 Blender 断言
+  旧档（不传参）sphere 仍是 482 顶点、cylinder 仍是 96 边/34 面。
+- **实测计数**（`geometry_test.py`，5.3.1）：icosphere sub1 = 12 顶点 / 20 面，sub2 = 42 / 80；
+  cone(12, r1=1, r2=0) = 13 顶点 / 13 面（12 侧三角 + 1 个 n-gon 底）；
+  circle(8, fill=True) = 8 顶点 / 1 面，(fill=False) = 8 / 0；
+  cube+subsurf(2) 98 顶点/96 面 → decimate(ratio=0.1) 后 11/13 面；
+  cube bevel(width=0.1, segments=2, ANGLE 30°) 后 8/6 → 56 顶点/54 面。
+- **低多边形多面体不要硬造 dodecahedron**：Blender 无原生十二面体图元，手写拓扑等于自己维护一份
+  几何库。要就用 `icosphere(subdivisions=1)`（12 顶点 / 20 面）或再叠 `decimate`。
+- `check.ps1` 第 20 步直接跑 `geometry_test.py`（真 `blender -b`），判据 `GEOMETRY OK`；
+  没有 Blender 时 SKIP 并退出 0，与其它依赖 Blender 的步骤一致。
