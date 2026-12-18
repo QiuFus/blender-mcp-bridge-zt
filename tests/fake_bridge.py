@@ -24,7 +24,7 @@ TINY_JPEG = base64.b64decode(
 )
 
 
-FAKE_VERSION = "0.8.0"
+FAKE_VERSION = "0.9.0"
 
 
 def scene_state() -> dict:
@@ -92,6 +92,7 @@ def write_result(params: dict) -> dict:
     return {"ok": True, "result": {
         "object": params.get("name"),
         "applied": True,
+        "relative": bool(params.get("relative", False)),
         "rolled_back": False,
         "atomic": True,
         "before": {"location": [0, 0, 0]},
@@ -197,6 +198,31 @@ def created_result(params: dict) -> dict:
 def deleted_result(params: dict) -> dict:
     if paused():
         return rejected("delete_object")
+    if params.get("names") is not None:
+        raw = params.get("names")
+        if not isinstance(raw, list) or not raw:
+            return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "names 必须是非空数组"}}
+        if len(raw) > 500:
+            return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "names 一次最多 500 条",
+                                            "received": len(raw), "limit": 500}}
+        deleted, missing = [], []
+        for name in raw:
+            obj = find_object(name)
+            if obj is None:
+                missing.append(name)
+            else:
+                OBJECTS.remove(obj)
+                deleted.append(name)
+        if not deleted:
+            return {"ok": False, "error": {"code": "NOT_FOUND", "message": "都不存在",
+                                            "not_found": missing}}
+        PAUSE["writes_applied"] += 1
+        PAUSE["last_write"] = {"op": "delete_object", "ok": True, "applied": True}
+        return {"ok": True, "result": {
+            "deleted": deleted, "not_found": missing, "count": len(deleted),
+            "remaining": len(OBJECTS), "applied": True, "rolled_back": False, "atomic": True,
+            "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+        }}
     obj = find_object(params.get("name"))
     if obj is None:
         return {"ok": False, "error": {"code": "NOT_FOUND",
@@ -332,6 +358,99 @@ def shading_result(params: dict) -> dict:
         "polygons_smooth": 6 if mode == "smooth" else 0, "polygons_total": 6,
         "vertices": 8, "faces": 6,
         "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+    }}
+
+
+def duplicate_result(params: dict) -> dict:
+    if paused():
+        return rejected("duplicate_object")
+    obj = find_object(params.get("name"))
+    if obj is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": f"场景里没有 {params.get('name')}"}}
+    new_name = params.get("new_name")
+    if not new_name:
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "需要 new_name"}}
+    if find_object(new_name) is not None:
+        return {"ok": False, "error": {"code": "NAME_EXISTS", "message": f"已有 {new_name}"}}
+    copy = dict(obj)
+    copy["name"] = new_name
+    for key in ("location", "rotation", "scale"):
+        if params.get(key) is not None:
+            copy["location" if key != "rotation" else "rotation_euler"] = params[key]
+    OBJECTS.append(copy)
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "duplicate_object", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "name": new_name, "object": new_name, "source": obj["name"],
+        "type": "MESH", "linked": bool(params.get("linked")),
+        "location": params.get("location") or [0, 0, 0],
+        "mesh": {"vertices": 8, "polygons": 6, "materials": []},
+        "applied": True, "rolled_back": False, "atomic": True,
+        "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+    }}
+
+
+def rename_result(params: dict) -> dict:
+    if paused():
+        return rejected("rename_object")
+    obj = find_object(params.get("old_name"))
+    if obj is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": "旧名不存在"}}
+    new_name = params.get("new_name")
+    if not new_name:
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "需要 new_name"}}
+    if find_object(new_name) is not None and new_name != params.get("old_name"):
+        return {"ok": False, "error": {"code": "NAME_EXISTS", "message": f"已有 {new_name}"}}
+    obj["name"] = new_name
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "rename_object", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "object": new_name, "old_name": params.get("old_name"), "new_name": new_name,
+        "changed": True, "applied": True, "rolled_back": False, "atomic": True,
+        "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+    }}
+
+
+def select_result(params: dict) -> dict:
+    if paused():
+        return rejected("select_objects")
+    names = params.get("names")
+    if not isinstance(names, list) or not names:
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "names 必须是非空数组"}}
+    mode = str(params.get("mode") or "replace").lower()
+    if mode not in ("replace", "add"):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "mode 不合法"}}
+    found = [name for name in names if find_object(name) is not None]
+    missing = [name for name in names if find_object(name) is None]
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "select_objects", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "selected": found, "not_found": missing, "count": len(found), "mode": mode,
+        "active": found[-1] if found else None,
+        "applied": True, "rolled_back": False, "atomic": True,
+        "scene": {"changed": False, "before": "aaa", "after": "aaa"},
+    }}
+
+
+def parent_result(params: dict) -> dict:
+    if paused():
+        return rejected("set_parent")
+    child = find_object(params.get("child"))
+    if child is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": "child 不存在"}}
+    parent_name = params.get("parent")
+    parent = find_object(parent_name) if parent_name else None
+    if parent_name and parent is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": "parent 不存在"}}
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "set_parent", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "child": child["name"], "parent": parent["name"] if parent else None,
+        "keep_transform": bool(params.get("keep_transform", True)),
+        "world_before": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        "world_after": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        "applied": True, "rolled_back": False, "atomic": True,
+        "scene": {"changed": False, "before": "aaa", "after": "aaa"},
     }}
 
 
@@ -498,6 +617,14 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 payload = {"id": request_id, **created_result(params)}
             elif op == "delete_object":
                 payload = {"id": request_id, **deleted_result(params)}
+            elif op == "duplicate_object":
+                payload = {"id": request_id, **duplicate_result(params)}
+            elif op == "rename_object":
+                payload = {"id": request_id, **rename_result(params)}
+            elif op == "select_objects":
+                payload = {"id": request_id, **select_result(params)}
+            elif op == "set_parent":
+                payload = {"id": request_id, **parent_result(params)}
             elif op == "set_material_color":
                 payload = {"id": request_id, **material_result(params)}
             elif op == "add_modifier":

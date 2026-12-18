@@ -51,7 +51,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.8.0")
+mcp = MCPServer("blender-mcp-bridge", version="0.9.0")
 
 HUMAN_HINT = "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
 HUMAN_MUST_CALL = "get_human_instructions"
@@ -432,11 +432,16 @@ async def set_object_transform(
     location: list[float] | None = None,
     rotation_euler: list[float] | None = None,
     scale: list[float] | None = None,
+    relative: bool = False,
 ) -> str:
     """改一个对象的变换（结构化写）。
 
-    原子性：先把三个参数全部校验完再落地，失败按旧值整体还原，不会留半截。
-    返回里 applied / rolled_back / atomic / scene.changed 说明这次调用到底改了没有。
+    `relative=False`（默认）是绝对覆盖，行为与旧版一致，rotation_euler 仍是 Blender
+    原生**弧度**；`relative=True` 是增量：location 加上该向量；rotation_euler 是
+    **对象局部轴**上的欧拉增量（**度**，不是世界轴）；scale 逐轴相乘。局部旋转用四元数复合实现（90° 再转 90° = 180°），返回的 euler 是等价分解。
+
+    原子性：先把参数全部校验完再落地，失败按旧值整体还原，不会留半截。
+    返回里 applied / rolled_back / atomic / relative / scene.changed 说明这次调用到底改了没有。
     暂停期间会被拒绝（AI_PAUSED）。
     """
     await _enter("set_object_transform", write=True)
@@ -447,6 +452,8 @@ async def set_object_transform(
         params["rotation_euler"] = list(rotation_euler)
     if scale is not None:
         params["scale"] = list(scale)
+    if relative:
+        params["relative"] = True
     result = await _call_detailed("set_object_transform", params)
     GATE.clear_sync_requirement()
     return _dumps(result)
@@ -509,10 +516,99 @@ async def create_primitive(
 
 
 @mcp.tool()
-async def delete_object(name: str, force: bool = False) -> str:
-    """按名字删对象。目标是相机或灯光时必须显式 force=true（删掉可能让渲染/抓帧失效）。"""
+async def delete_object(
+    name: str | None = None,
+    names: list[str] | None = None,
+    force: bool = False,
+) -> str:
+    """按名字删对象；也支持一次删一批（`names`，比逐个调用省上百次往返）。
+
+    `name` 与 `names` 只能给一个。`names` 为 1–500 条，逐个删：中间不存在的进 `not_found`，
+    不整体失败；全部都不存在才报 NOT_FOUND；一次调用只压一次 undo。
+    目标是相机或灯光时必须显式 force=true（删掉可能让渲染/抓帧失效）。
+    不做通配 / 正则 / 「删全部」。
+    """
+    if name and names:
+        raise ToolError("BAD_REQUEST: name 与 names 只能给一个")
     await _enter("delete_object", write=True)
-    result = await _call_detailed("delete_object", {"name": name, "force": bool(force)})
+    payload: dict = {"force": bool(force)}
+    if names is not None:
+        payload["names"] = list(names)
+    else:
+        payload["name"] = name
+    result = await _call_detailed("delete_object", payload)
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def duplicate_object(
+    name: str,
+    new_name: str,
+    location: list[float] | None = None,
+    rotation: list[float] | None = None,
+    scale: list[float] | None = None,
+    linked: bool = False,
+) -> str:
+    """复制一个对象（连同修改器与父级），放进源对象所在的 collection。
+
+    `linked=False`（默认）时 mesh 数据独立复制；`linked=True` 共享同一份数据。
+    `new_name` 已存在报 NAME_EXISTS，不复制。给的 location / rotation / scale 直接**覆盖**
+    新对象对应的局部值（不是偏移）。返回与 get_object 同口径的摘要。
+    """
+    await _enter("duplicate_object", write=True)
+    payload: dict = {"name": name, "new_name": new_name, "linked": bool(linked)}
+    if location is not None:
+        payload["location"] = list(location)
+    if rotation is not None:
+        payload["rotation"] = list(rotation)
+    if scale is not None:
+        payload["scale"] = list(scale)
+    result = await _call_detailed("duplicate_object", payload)
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def rename_object(old_name: str, new_name: str) -> str:
+    """只改对象名：新名已存在报 NAME_EXISTS，旧名不存在报 NOT_FOUND。
+
+    材质与 mesh 数据块的名字**不跟改**（它们可能被别的对象共用）。
+    """
+    await _enter("rename_object", write=True)
+    result = await _call_detailed("rename_object", {"old_name": old_name, "new_name": new_name})
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def select_objects(names: list[str], mode: str = "replace") -> str:
+    """设选择集：`replace` 先清空再选 / `add` 追加；最后一个找到的对象设为 active。
+
+    不存在的名字进 `not_found`，不整体失败。给 `export_glb(selection=true)` 一个入口。
+    """
+    await _enter("select_objects", write=True)
+    result = await _call_detailed("select_objects", {"names": list(names), "mode": mode})
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def set_parent(
+    child: str,
+    parent: str | None = None,
+    keep_transform: bool = True,
+) -> str:
+    """给对象设父级；`parent=None` 表示解父。不做 join（合并不可逆）。
+
+    `keep_transform=True` 用 matrix_parent_inverse 保住世界位置：父子建立后 child 的
+    世界矩阵不变（返回 world_before / world_after 供核对）。
+    """
+    await _enter("set_parent", write=True)
+    payload: dict = {"child": child, "keep_transform": bool(keep_transform)}
+    if parent not in (None, ""):
+        payload["parent"] = parent
+    result = await _call_detailed("set_parent", payload)
     GATE.clear_sync_requirement()
     return _dumps(result)
 

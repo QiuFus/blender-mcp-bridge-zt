@@ -172,7 +172,7 @@ function Resolve-Node([string]$explicit) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '1/20 文件齐备'
+Write-Step '1/21 文件齐备'
 $required = @(
     'blender_mcp_bridge\blender_manifest.toml',
     'blender_mcp_bridge\__init__.py',
@@ -188,7 +188,7 @@ if ($missing.Count -eq 0) { Write-Pass "核心文件齐全（$($required.Count) 
 else { Write-Fail "缺少文件：$($missing -join ', ')" }
 
 # ---------------------------------------------------------------------------
-Write-Step '2/20 定位 Blender'
+Write-Step '2/21 定位 Blender'
 $resolved = Resolve-Blender $Blender
 if ($resolved.Error) {
     $Blender = ''  # 清空，后面的步骤统一跳过，避免拿无效路径去调用
@@ -204,7 +204,7 @@ if ($resolved.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '3/20 扩展 manifest 校验'
+Write-Step '3/21 扩展 manifest 校验'
 if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
     $output = Invoke-Capture $Blender @('--command', 'extension', 'validate', $ExtDir)
     if ($output -match 'Success parsing TOML') { Write-Pass 'manifest 合法' }
@@ -237,7 +237,7 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '4/20 代码可编译'
+Write-Step '4/21 代码可编译'
 $resolvedPy = Resolve-Python $Python
 $Py = ''
 if ($resolvedPy.Error) {
@@ -250,7 +250,7 @@ if ($resolvedPy.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '5/20 Blender 后台协议冒烟'
+Write-Step '5/21 Blender 后台协议冒烟'
 if ($Blender) {
     $smoke = Join-Path $Tests 'smoke_bridge.py'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $smoke)
@@ -266,7 +266,7 @@ if ($Blender) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '6/20 MCP 工具冒烟（对着假桥接，不需要 Blender）'
+Write-Step '6/21 MCP 工具冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $probe = Invoke-Capture $Py @('-c', 'import mcp')
     if ($LASTEXITCODE -ne 0) {
@@ -288,7 +288,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '7/20 暂停门控冒烟（对着假桥接，不需要 Blender）'
+Write-Step '7/21 暂停门控冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $pauseSmoke = Join-Path $Tests 'mcp_pause_smoke.py'
     $output = Invoke-Capture $Py @($pauseSmoke)
@@ -304,7 +304,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '8/20 大帧回归（BridgeClient 真实路径）'
+Write-Step '8/21 大帧回归（BridgeClient 真实路径）'
 if ($Py) {
     $frameTest = Join-Path $Tests 'client_frame_test.py'
     $output = Invoke-Capture $Py @($frameTest)
@@ -320,7 +320,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '9/20 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
+Write-Step '9/21 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $sseTest = Join-Path $Tests 'host_sse_test.py'
     $output = Invoke-Capture $Py @($sseTest)
@@ -336,7 +336,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '10/20 相位馈值（新起 server 首调 bridge_status）'
+Write-Step '10/21 相位馈值（新起 server 首调 bridge_status）'
 if ($Py) {
     $gateTest = Join-Path $Tests 'gate_parity_test.py'
     $output = Invoke-Capture $Py @($gateTest)
@@ -352,7 +352,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '11/20 中文名 stdio 往返（cp936 环境，不需要 Blender）'
+Write-Step '11/21 中文名 stdio 往返（cp936 环境，不需要 Blender）'
 if ($Py) {
     $utf8Test = Join-Path $Tests 'utf8_stdio_test.py'
     $output = Invoke-Capture $Py @($utf8Test)
@@ -368,7 +368,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '12/20 建模工具协议与错误分支（真 server + 假桥接，不需要 Blender）'
+Write-Step '12/21 建模工具协议与错误分支（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $modelingTest = Join-Path $Tests 'modeling_tools_test.py'
     $output = Invoke-Capture $Py @($modelingTest)
@@ -384,7 +384,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '13/20 open_blender 复用与端口占用（不需要 Blender）'
+Write-Step '13/21 open_blender 复用与端口占用（不需要 Blender）'
 if ($Py) {
     $openTest = Join-Path $Tests 'open_blender_test.py'
     $output = Invoke-Capture $Py @($openTest)
@@ -399,7 +399,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '14/20 写文件白名单与宿主页面端口（不需要 Blender）'
+Write-Step '14/21 写文件白名单与宿主页面端口（不需要 Blender）'
 if ($Py) {
     $saveTest = Join-Path $Tests 'save_export_test.py'
     $output = Invoke-Capture $Py @($saveTest)
@@ -415,7 +415,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '15/20 补充指令送达与写操作硬闸（真 server + 假桥接 + 宿主页面）'
+Write-Step '15/21 补充指令送达与写操作硬闸（真 server + 假桥接 + 宿主页面）'
 if ($Py) {
     $humanTest = Join-Path $Tests 'human_gate_test.py'
     $output = Invoke-Capture $Py @($humanTest)
@@ -431,7 +431,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '16/20 读也挡一拍与收件箱落盘（真 server + 假桥接，不需要 Blender）'
+Write-Step '16/21 读也挡一拍与收件箱落盘（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $deliveryTest = Join-Path $Tests 'human_delivery_test.py'
     $output = Invoke-Capture $Py @($deliveryTest)
@@ -447,7 +447,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '17/20 装载已有 .blend（真 server + 假桥接，不需要 Blender）'
+Write-Step '17/21 装载已有 .blend（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $openTest = Join-Path $Tests 'open_blend_test.py'
     $output = Invoke-Capture $Py @($openTest)
@@ -463,7 +463,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '18/20 宿主页面脚本能跑（真 JS 引擎；没有 node 就跳过）'
+Write-Step '18/21 宿主页面脚本能跑（真 JS 引擎；没有 node 就跳过）'
 $nodeResolved = Resolve-Node $NodeExe
 if ($nodeResolved.Error) {
     # 明确给了路径却不存在：直接判失败，不回退 PATH（否则"打错的路径"也会被当成通过）
@@ -494,7 +494,7 @@ elseif ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '19/20 dirty 闸真机用例（blender -b；没有 Blender 就跳过）'
+Write-Step '19/21 dirty 闸真机用例（blender -b；没有 Blender 就跳过）'
 if ($Blender) {
     $dirtyLog = Join-Path $env:TEMP 'blmcp_dirty_gate_step19.log'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1',
@@ -514,7 +514,7 @@ else {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '20/20 几何断言（真 blender -b：图元计数 / decimate 降面 / bevel 加顶点 / 着色）'
+Write-Step '20/21 几何断言（真 blender -b：图元计数 / decimate 降面 / bevel 加顶点 / 着色）'
 if ($Blender) {
     $geometryLog = Join-Path $env:TEMP 'blmcp_geometry_step20.log'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1',
@@ -522,7 +522,7 @@ if ($Blender) {
     Set-Content -LiteralPath $geometryLog -Value $output -Encoding utf8
     if ($output -match 'GEOMETRY OK') {
         $passed = ([regex]::Matches($output, '"ok": true')).Count
-        Write-Pass "几何计数按事实对上（$passed 项断言：ico 12/20 与 42/80、cone 13/13、circle 8/1 与 8/0、旧默认 sphere 482）"
+        Write-Pass "几何计数按事实对上（$passed 项断言：ico 12/21 与 42/80、cone 13/13、circle 8/1 与 8/0、旧默认 sphere 482）"
     }
     else {
         Write-Fail '几何断言没过（图元参数/decimate/bevel/着色有一项不对）'
@@ -531,6 +531,26 @@ if ($Blender) {
 }
 else {
     Write-Skip '跳过：没有可用的 Blender（这些数字必须真 Blender 数）'
+}
+
+# ---------------------------------------------------------------------------
+Write-Step '21/21 组装断言（真 blender -b：批量删/undo、复制、改名、相对变换、选择+导出、设父）'
+if ($Blender) {
+    $assemblyLog = Join-Path $env:TEMP 'blmcp_assembly_step21.log'
+    $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1',
+        '--python', (Join-Path $Tests 'assembly_test.py'))
+    Set-Content -LiteralPath $assemblyLog -Value $output -Encoding utf8
+    if ($output -match 'ASSEMBLY OK') {
+        $passed = ([regex]::Matches($output, '"ok": true')).Count
+        Write-Pass "组装断言全绿（$passed 项：103 个批量删一次 undo 回 103、复制 8/8 顶点、改名冲突、相对 5→6 与 90+90、选 2 个导出、设父世界矩阵 0 偏差）"
+    }
+    else {
+        Write-Fail '组装断言没过（批量删除 / 复制 / 改名 / 相对变换 / 选择导出 / 设父有一项不对）'
+        Show-Tail $output 30
+    }
+}
+else {
+    Write-Skip '跳过：没有可用的 Blender（批量 undo 与几何计数必须真 Blender）'
 }
 
 # ---------------------------------------------------------------------------

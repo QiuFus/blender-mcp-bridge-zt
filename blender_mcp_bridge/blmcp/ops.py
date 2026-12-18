@@ -17,7 +17,7 @@ import bpy
 
 from . import capture, fingerprint, paths, protocol, state
 
-ADDON_VERSION = "0.8.0"
+ADDON_VERSION = "0.9.0"
 
 # ---- dirty 的两本账 -------------------------------------------------------
 # 所有写操作走 bmesh / 属性直赋，**绕过 undo 系统**，所以 `bpy.data.is_dirty` 一直是 False
@@ -153,14 +153,8 @@ def op_list_objects(params: dict) -> dict:
     return {"total": len(objects), "returned": len(items), "objects": items}
 
 
-def op_get_object(params: dict) -> dict:
-    name = params.get("name")
-    if not name:
-        raise protocol.BridgeError("BAD_REQUEST", "get_object 需要 name 参数")
-    obj = bpy.data.objects.get(name)
-    if obj is None:
-        raise protocol.BridgeError("NOT_FOUND", f"场景里没有名为 {name} 的对象")
-
+def _object_summary(obj) -> dict:
+    """一个对象的完整摘要（get_object 与 duplicate_object 共用同一口径）。"""
     info: dict[str, Any] = {
         "name": obj.name,
         "type": obj.type,
@@ -186,6 +180,16 @@ def op_get_object(params: dict) -> dict:
             "materials": [mat.name if mat else None for mat in obj.data.materials],
         }
     return info
+
+
+def op_get_object(params: dict) -> dict:
+    name = params.get("name")
+    if not name:
+        raise protocol.BridgeError("BAD_REQUEST", "get_object 需要 name 参数")
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        raise protocol.BridgeError("NOT_FOUND", f"场景里没有名为 {name} 的对象")
+    return _object_summary(obj)
 
 
 def op_snapshot(params: dict) -> dict:
@@ -240,6 +244,9 @@ def op_set_object_transform(params: dict) -> dict:
 
     能保证原子性是因为：先把三类参数全部解析校验完，再逐项赋值；赋值阶段若抛异常，
     用事先存下的旧值整体还原。整个过程在主线程一口气跑完，中途不可能被暂停打断。
+
+    `relative=True` 时是增量语义：location 是当前位置加上该向量；rotation 是**对象局部轴**
+    上的欧拉增量（度），不是世界轴；scale 是逐轴相乘。默认 `False` 保持旧的绝对行为。
     """
     name = params.get("name")
     if not name:
@@ -248,6 +255,7 @@ def op_set_object_transform(params: dict) -> dict:
     if obj is None:
         raise protocol.BridgeError("NOT_FOUND", f"场景里没有名为 {name} 的对象")
 
+    relative = bool(params.get("relative"))
     targets = {}
     for key in TRANSFORM_KEYS:
         value = _read_triplet(params, key)
@@ -261,8 +269,25 @@ def op_set_object_transform(params: dict) -> dict:
     before = {key: tuple(float(v) for v in getattr(obj, key)) for key in targets}
     before_fp = fingerprint.scene_fingerprint()
     try:
-        for key, value in targets.items():
-            setattr(obj, key, value)
+        if relative:
+            from mathutils import Euler, Vector
+
+            if "location" in targets:
+                obj.location = Vector(obj.location) + Vector(targets["location"])
+            if "rotation_euler" in targets:
+                # 局部轴增量：q_new = q_old @ q_delta。欧拉分量按 XYZ 分解回去，
+                # 所以 90° 再转 90° 得到 180°，与四元数结果一致。
+                delta = Euler(tuple(math.radians(v) for v in targets["rotation_euler"]), "XYZ")
+                composed = obj.rotation_euler.to_quaternion() @ delta.to_quaternion()
+                obj.rotation_euler = composed.to_euler("XYZ")
+            if "scale" in targets:
+                obj.scale = tuple(
+                    float(current) * float(delta_value)
+                    for current, delta_value in zip(obj.scale, targets["scale"])
+                )
+        else:
+            for key, value in targets.items():
+                setattr(obj, key, value)
         bpy.context.view_layer.update()
     except Exception as exc:  # noqa: BLE001 - 逐项还原后原样上报
         restored = True
@@ -291,6 +316,7 @@ def op_set_object_transform(params: dict) -> dict:
         "applied": True,
         "rolled_back": False,
         "atomic": True,
+        "relative": relative,
         "before": {key: list(value) for key, value in before.items()},
         "after": {key: list(value) for key, value in after.items()},
         **_write_epilogue(),
@@ -639,8 +665,104 @@ def _fail_write(code: str, message: str, before_fp: dict, restored: bool, **extr
     )
 
 
+MAX_DELETE_BATCH = 500
+MAX_SELECT_BATCH = 500
+
+
+def _read_name_list(params: dict, key: str, limit: int, op: str) -> list[str]:
+    raw = params.get(key)
+    if not isinstance(raw, (list, tuple)):
+        raise protocol.BridgeError("BAD_REQUEST", f"{op} 的 {key} 必须是名字数组")
+    names = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"{key} 里每一项都必须是非空字符串（收到 {item!r}）"
+            )
+        if item not in names:
+            names.append(item)
+    if not names:
+        raise protocol.BridgeError("BAD_REQUEST", f"{key} 至少要有一个名字")
+    if len(names) > limit:
+        raise protocol.BridgeError(
+            "BAD_REQUEST",
+            f"{key} 一次最多 {limit} 条（收到 {len(names)} 条）",
+            received=len(names), limit=limit,
+        )
+    return names
+
+
+def _delete_batch(params: dict, names: list[str]) -> dict:
+    """批量删除：逐个删，不存在的记进 not_found，不做整体回滚。
+
+    一次调用只压一次 undo（不然 103 个对象就是 103 步，用户按 Ctrl+Z 得按到手软）。
+    """
+    force = bool(params.get("force"))
+    blocked = []
+    for name in names:
+        obj = bpy.data.objects.get(name)
+        if obj is not None and obj.type in ("CAMERA", "LIGHT") and not force:
+            blocked.append({"name": obj.name, "type": obj.type})
+    if blocked:
+        raise protocol.BridgeError(
+            "REQUIRES_FORCE",
+            f"这批里有相机/灯光：{[item['name'] for item in blocked]}；确认要删请传 force=true",
+            objects=blocked,
+        )
+
+    before_fp = fingerprint.scene_fingerprint()
+    deleted: list[str] = []
+    not_found: list[str] = []
+    try:
+        for name in names:
+            obj = bpy.data.objects.get(name)
+            if obj is None:
+                not_found.append(name)
+                continue
+            bpy.data.objects.remove(obj, do_unlink=True)
+            deleted.append(name)
+        _refresh_view()
+    except Exception as exc:  # noqa: BLE001 - 批量不整体回滚，如实报 partial
+        _fail_write(
+            "WRITE_FAILED", f"{type(exc).__name__}: {exc}", before_fp, False,
+            deleted=deleted, not_found=not_found, count=len(deleted),
+            remaining=len(bpy.data.objects),
+        )
+
+    if not deleted:
+        raise protocol.BridgeError(
+            "NOT_FOUND", f"这些名字在场景里都不存在：{not_found}",
+            not_found=not_found, count=0, remaining=len(bpy.data.objects),
+        )
+    if deleted:
+        state.set_last_agent_object(deleted[-1])
+    return {
+        "deleted": deleted,
+        "not_found": not_found,
+        "count": len(deleted),
+        "remaining": len(bpy.data.objects),
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        **_write_epilogue(),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
 def op_delete_object(params: dict) -> dict:
-    """按名字删对象。相机与灯光是「看不见但一切依赖它」的东西，删它们必须显式 force=true。"""
+    """按名字删对象；也可以一次删一批（`names`）。
+
+    相机与灯光是「看不见但一切依赖它」的东西，删它们必须显式 force=true。
+    `names` 批量：1–500 条，逐个删，不存在的进 `not_found` 不整体失败；全部不存在才报 NOT_FOUND；
+    一次调用只压一次 undo。不做通配 / 正则 / 「删全部」。
+    """
+    name = params.get("name")
+    names = params.get("names")
+    if name and names:
+        raise protocol.BridgeError("BAD_REQUEST", "name 与 names 只能给一个")
+    if names is not None:
+        batch = _read_name_list(params, "names", MAX_DELETE_BATCH, "delete_object")
+        return _delete_batch(params, batch)
     obj = _require_object(params, "delete_object")
     force = bool(params.get("force"))
     if obj.type in ("CAMERA", "LIGHT") and not force:
@@ -664,6 +786,8 @@ def op_delete_object(params: dict) -> dict:
         **info,
         "applied": True,
         "deleted": True,
+        "count": 1,
+        "remaining": len(bpy.data.objects),
         "rolled_back": False,
         "atomic": True,
         **_write_epilogue(),
@@ -1127,6 +1251,275 @@ def op_set_shading(params: dict) -> dict:
     }
 
 
+def _link_like(obj, new_obj) -> None:
+    """把新对象放进源对象所在的 collection（没有就放场景根 collection）。"""
+    collection = obj.users_collection[0] if obj.users_collection else bpy.context.scene.collection
+    collection.objects.link(new_obj)
+
+
+def _matrix_list(matrix) -> list[float]:
+    return [round(float(matrix[row][col]), 6) for row in range(4) for col in range(4)]
+
+
+def op_duplicate_object(params: dict) -> dict:
+    """复制一个对象（连同修改器与父级）；`linked=False` 时 mesh 数据也独立复制。
+
+    `new_name` 已存在就报 NAME_EXISTS，不复制。给的 location / rotation / scale 直接**覆盖**
+    新对象对应的局部值（不是偏移语义）。返回与 get_object 同口径的摘要。
+    """
+    obj = _require_object(params, "duplicate_object")
+    new_name = params.get("new_name")
+    if not new_name or not isinstance(new_name, str):
+        raise protocol.BridgeError("BAD_REQUEST", "duplicate_object 需要 new_name 参数")
+    if bpy.data.objects.get(new_name) is not None:
+        raise protocol.BridgeError(
+            "NAME_EXISTS", f"场景里已经有名为 {new_name} 的对象，换个名字", name=new_name
+        )
+    linked = bool(params.get("linked"))
+    overrides = {}
+    for key in ("location", "rotation", "rotation_euler", "scale"):
+        value = _read_triplet(params, key)
+        if value is not None:
+            overrides["rotation_euler" if key == "rotation" else key] = value
+
+    before_fp = fingerprint.scene_fingerprint()
+    new_obj = None
+    copied_data = None
+    try:
+        new_obj = obj.copy()
+        if not linked and getattr(obj, "data", None) is not None:
+            copied_data = obj.data.copy()
+            new_obj.data = copied_data
+        new_obj.parent = obj.parent
+        if obj.parent is not None:
+            new_obj.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
+        _link_like(obj, new_obj)
+        new_obj.name = new_name
+        if new_obj.name != new_name:
+            raise protocol.BridgeError(
+                "NAME_EXISTS", f"名字 {new_name} 被占用（Blender 自动改名成 {new_obj.name}）",
+                name=new_name,
+            )
+        for key, value in overrides.items():
+            setattr(new_obj, key, value)
+        view_layer = bpy.context.view_layer
+        if view_layer is not None:
+            view_layer.objects.active = new_obj
+            new_obj.select_set(True)
+        _refresh_view()
+    except BaseException as exc:  # noqa: BLE001
+        restored = True
+        if new_obj is not None:
+            try:
+                bpy.data.objects.remove(new_obj, do_unlink=True)
+            except Exception:  # noqa: BLE001
+                restored = False
+        if copied_data is not None and getattr(copied_data, "users", 0) == 0:
+            try:
+                bpy.data.meshes.remove(copied_data)
+            except Exception:  # noqa: BLE001
+                restored = False
+        code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
+        message = exc.message if isinstance(exc, protocol.BridgeError) else f"{type(exc).__name__}: {exc}"
+        details = dict(exc.extra) if isinstance(exc, protocol.BridgeError) else {}
+        _fail_write(code, message, before_fp, restored, source=obj.name, **details)
+
+    state.set_last_agent_object(new_obj.name)
+    summary = _object_summary(new_obj)
+    summary.update({
+        "object": new_obj.name,
+        "source": obj.name,
+        "linked": linked,
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        **_write_epilogue(),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    })
+    return summary
+
+
+def op_rename_object(params: dict) -> dict:
+    """只改对象名；材质与 mesh 数据块的名字不跟改（它们可能被别的对象共用）。"""
+    old_name = params.get("old_name")
+    if not old_name:
+        raise protocol.BridgeError("BAD_REQUEST", "rename_object 需要 old_name")
+    obj = bpy.data.objects.get(old_name)
+    if obj is None:
+        raise protocol.BridgeError("NOT_FOUND", f"场景里没有名为 {old_name} 的对象")
+    new_name = params.get("new_name")
+    if not new_name or not isinstance(new_name, str):
+        raise protocol.BridgeError("BAD_REQUEST", "rename_object 需要 new_name")
+    existing = bpy.data.objects.get(new_name)
+    if existing is not None and existing != obj:
+        raise protocol.BridgeError(
+            "NAME_EXISTS", f"场景里已经有名为 {new_name} 的对象，换个名字", name=new_name
+        )
+
+    before_fp = fingerprint.scene_fingerprint()
+    if obj.name == new_name:
+        return {
+            "object": new_name, "old_name": old_name, "new_name": new_name,
+            "changed": False, "applied": True, "rolled_back": False, "atomic": True,
+            **_write_epilogue(),
+            "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+        }
+    try:
+        obj.name = new_name
+        if obj.name != new_name:
+            raise protocol.BridgeError(
+                "NAME_EXISTS", f"名字 {new_name} 被占用（Blender 自动改名成 {obj.name}）",
+                name=new_name,
+            )
+    except BaseException as exc:  # noqa: BLE001
+        restored = True
+        try:
+            obj.name = old_name
+        except Exception:  # noqa: BLE001
+            restored = False
+        code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
+        message = exc.message if isinstance(exc, protocol.BridgeError) else f"{type(exc).__name__}: {exc}"
+        details = dict(exc.extra) if isinstance(exc, protocol.BridgeError) else {}
+        _fail_write(code, message, before_fp, restored, object=old_name, **details)
+
+    state.set_last_agent_object(new_name)
+    return {
+        "object": new_name,
+        "old_name": old_name,
+        "new_name": new_name,
+        "changed": True,
+        "data_name": getattr(obj.data, "name", None) if getattr(obj, "data", None) else None,
+        "materials": [slot.material.name if slot.material else None for slot in obj.material_slots],
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        **_write_epilogue(),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
+def op_select_objects(params: dict) -> dict:
+    """按名字设选择集：`mode=replace` 先清空再选，`add` 追加；最后一个找到的对象设为 active。"""
+    names = _read_name_list(params, "names", MAX_SELECT_BATCH, "select_objects")
+    mode = str(params.get("mode") or "replace").strip().lower()
+    if mode not in ("replace", "add"):
+        raise protocol.BridgeError("BAD_REQUEST", f"mode 必须是 replace 或 add，收到 {mode!r}")
+    view_layer = bpy.context.view_layer
+    if view_layer is None:
+        raise protocol.BridgeError("WRITE_FAILED", "拿不到 view_layer")
+
+    before_fp = fingerprint.scene_fingerprint()
+    if mode == "replace":
+        for obj in view_layer.objects:
+            obj.select_set(False)
+    selected: list[str] = []
+    not_found: list[str] = []
+    last = None
+    for name in names:
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            not_found.append(name)
+            continue
+        obj.select_set(True)
+        selected.append(obj.name)
+        last = obj
+    if last is not None:
+        view_layer.objects.active = last
+        state.set_last_agent_object(last.name)
+    return {
+        "selected": selected,
+        "not_found": not_found,
+        "count": len(selected),
+        "mode": mode,
+        "active": last.name if last else None,
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        **_write_epilogue(),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
+def _world_delta(before, after) -> float:
+    return max(abs(float(a) - float(b)) for a, b in zip(_matrix_list(before), _matrix_list(after)))
+
+
+def op_set_parent(params: dict) -> dict:
+    """给对象设父级；`parent=None` 表示解父。不做 join（合并对象另说，且不可逆）。
+
+    `keep_transform=True` 用 `matrix_parent_inverse` 保住世界位置：父子建立后 child 的
+    世界矩阵不变（实测容差 1e-4，超了回滚并报 WRITE_FAILED）。
+    """
+    child_name = params.get("child")
+    if not child_name:
+        raise protocol.BridgeError("BAD_REQUEST", "set_parent 需要 child")
+    child = bpy.data.objects.get(child_name)
+    if child is None:
+        raise protocol.BridgeError("NOT_FOUND", f"场景里没有名为 {child_name} 的对象")
+    parent_name = params.get("parent")
+    parent = None
+    if parent_name not in (None, ""):
+        parent = bpy.data.objects.get(parent_name)
+        if parent is None:
+            raise protocol.BridgeError("NOT_FOUND", f"场景里没有名为 {parent_name} 的对象")
+        if parent == child:
+            raise protocol.BridgeError("BAD_REQUEST", "对象不能把自己设成父级")
+        ancestor = parent.parent
+        while ancestor is not None:
+            if ancestor == child:
+                raise protocol.BridgeError(
+                    "BAD_REQUEST", f"不能把 {child_name} 设成 {parent_name} 的父级：会形成循环"
+                )
+            ancestor = ancestor.parent
+    keep_transform = params.get("keep_transform")
+    keep_transform = True if keep_transform is None else bool(keep_transform)
+
+    _refresh_view()
+    world_before = child.matrix_world.copy()
+    before_fp = fingerprint.scene_fingerprint()
+    try:
+        child.parent = parent
+        if parent is not None:
+            child.matrix_parent_inverse = parent.matrix_world.inverted()
+        if keep_transform:
+            child.matrix_world = world_before
+        _refresh_view()
+        world_after = child.matrix_world.copy()
+        if keep_transform and _world_delta(world_before, world_after) > 1e-4:
+            raise protocol.BridgeError(
+                "WRITE_FAILED",
+                f"保世界位置失败：矩阵偏差 {_world_delta(world_before, world_after):.6f} > 1e-4",
+                world_before=_matrix_list(world_before),
+                world_after=_matrix_list(world_after),
+            )
+    except BaseException as exc:  # noqa: BLE001
+        restored = True
+        try:
+            child.parent = None
+            child.matrix_world = world_before
+            _refresh_view()
+        except Exception:  # noqa: BLE001
+            restored = False
+        code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
+        message = exc.message if isinstance(exc, protocol.BridgeError) else f"{type(exc).__name__}: {exc}"
+        details = dict(exc.extra) if isinstance(exc, protocol.BridgeError) else {}
+        _fail_write(code, message, before_fp, restored, child=child_name, **details)
+
+    state.set_last_agent_object(child.name)
+    return {
+        "child": child.name,
+        "parent": parent.name if parent else None,
+        "keep_transform": keep_transform,
+        "world_before": _matrix_list(world_before),
+        "world_after": _matrix_list(world_after),
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        **_write_epilogue(),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
 def _undo_push() -> bool:
     try:
         bpy.ops.ed.undo_push(message="blmcp execute_code")
@@ -1470,6 +1863,10 @@ OPS: dict[str, Callable[[dict], Any]] = {
     protocol.OP_EXECUTE_CODE: op_execute_code,
     protocol.OP_CREATE_PRIMITIVE: op_create_primitive,
     protocol.OP_DELETE_OBJECT: op_delete_object,
+    protocol.OP_DUPLICATE_OBJECT: op_duplicate_object,
+    protocol.OP_RENAME_OBJECT: op_rename_object,
+    protocol.OP_SELECT_OBJECTS: op_select_objects,
+    protocol.OP_SET_PARENT: op_set_parent,
     protocol.OP_SET_MATERIAL_COLOR: op_set_material_color,
     protocol.OP_ADD_MODIFIER: op_add_modifier,
     protocol.OP_SET_MODIFIER_PARAM: op_set_modifier_param,

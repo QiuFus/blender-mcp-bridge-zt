@@ -1,11 +1,11 @@
-﻿# Blender MCP Bridge
+# Blender MCP Bridge
 
 给外部 AI Agent 用的 Blender 桥接：**边建模边看视口**，并且能随时**暂停交接**。
 
-当前进度：**阶段 1 / 2 / 4A + 4B-min + 4D / 5 / 5.1 / 6 已完成** —— 场景查询、视口抓帧、低帧率实时推流、
+当前进度：**阶段 1 / 2 / 4A + 4B-min + 4D / 5 / 5.1 / 6 / 7 批 A / 7 批 B 已完成** —— 场景查询、视口抓帧、低帧率实时推流、
 最小宿主页面；暂停交接（`RUNNING → PAUSE_REQUESTED → PAUSED`）、写操作门控 `AI_PAUSED`、
-结构化写 `set_object_transform`、单独的 `execute_blender_code` 开关；「一句话拉起 Blender」
-（`open_blender`）、四个建模工具（建几何体 / 删对象 / 材质颜色 / 修改器及其参数）；
+结构化写 `set_object_transform`（含 `relative` 局部轴增量）、单独的 `execute_blender_code` 开关；「一句话拉起 Blender」
+（`open_blender`）、建模与组装工具（7 种图元 / 批量删除 / 复制 / 改名 / 选择 / 设父 / 材质颜色 / 修改器及其参数 / 着色）；
 存盘与导出（`save_blend` / `export_glb`，带路径白名单）；运行中补充要求能真正送达模型
 （工具返回夹带 + 写操作硬闸）；装载已有 `.blend`（`open_blend` 到当前实例 / `open_blender(file=…)`
 冷启动带文件）。4C 视口状态条还没做。
@@ -25,7 +25,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.8.0**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.9.0**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -68,7 +68,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.8.0.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.9.0.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -117,9 +117,13 @@ python -m venv .venv
 | `get_viewport_snapshot` | 按需抓一张高分辨率视口快照（JPEG）；有待读补充指令时额外返回一个文本块 | 只读 |
 | `get_pause_state` | 查询暂停相位、在飞的写操作数、最近一次写的结果 | 只读 |
 | `get_human_instructions` | 取走宿主页面输入的补充指令，**任何时刻可调**（取走即清空） | 只读 |
-| `set_object_transform` | 改一个对象的 location / rotation_euler / scale | 写（结构化，原子） |
+| `set_object_transform` | 改一个对象的 location / rotation_euler / scale；`relative=true` 时位置相加、旋转按**对象局部轴**加增量（度）、缩放逐轴相乘；绝对模式仍是 Blender 原生弧度 | 写（结构化，原子） |
 | `create_primitive` | 建 cube / sphere / cylinder / plane / cone / icosphere / circle，按类型开放参数（`params`），重名报 `NAME_EXISTS` | 写（结构化，原子） |
-| `delete_object` | 按名字删；相机/灯光要 `force=true` | 写（结构化，原子） |
+| `delete_object` | 按 `name` 单删或按 `names` 批量删（1–500 条）；相机/灯光要 `force=true`；批量里允许部分不存在，一次调用只压一次 undo | 写（结构化，原子） |
+| `duplicate_object` | 复制对象到同一 collection，可带新的 loc/rot/scale；`linked=false` 时网格数据独立，修改器与父级一并复制 | 写（结构化，原子） |
+| `rename_object` | 只改对象名；mesh 数据名与材质名不跟改 | 写（结构化，原子） |
+| `select_objects` | 选中一批对象（`mode=replace/add`），最后一个设为 active，可接 `export_glb(selection=true)` | 写（结构化，原子） |
+| `set_parent` | 设父级 / `parent=null` 解父；`keep_transform=true` 用 `matrix_parent_inverse` 保住世界矩阵 | 写（结构化，原子） |
 | `set_material_color` | 建/改材质并设 `diffuse_color`（Solid 模式看的就是它） | 写（结构化，原子） |
 | `add_modifier` | 加修改器：subsurf / mirror / array / decimate / bevel，可带初始参数 | 写（结构化，原子） |
 | `set_modifier_param` | 改修改器参数，键名用 Blender 原生名 | 写（结构化，原子） |
@@ -132,7 +136,7 @@ python -m venv .venv
 
 ## 建模工具怎么用
 
-六个建模工具都走同一套规矩：**暂停期间拒绝（`AI_PAUSED`）、不设超时、先校验再落地、失败还原、
+建模与组装工具都走同一套规矩：**暂停期间拒绝（`AI_PAUSED`）、不设超时、先校验再落地、失败还原、
 结果里带 `scene.changed`**。几个刻意的选择：
 
 - `create_primitive` 重名**报错**，不静默改成 `Cube.001` —— 后面按名字找对象时会找不到，比报错难查。
@@ -153,9 +157,22 @@ python -m venv .venv
   **`Smooth by Angle`（NODES）**，角度在 node_group 的 `Input_1` 上；重复设置复用同一个。
   返回的 `auto_smooth.method="modifier"` 与 `modifiers` 列表如实反映它（用户和后续工具都看得见）。
 - `delete_object` 删相机/灯光要显式 `force=true`：删掉相机，抓帧和渲染就直接废了。
-  另外**删对象不删材质**：`obj.data.materials` 里的材质数据块会留在 `bpy.data.materials` 里
+  批量删除用 `names`（1–500 条，和 `name` 二选一）：中间有不存在的名字不整体回滚，返回
+  `deleted` / `not_found` / `count` / `remaining`；全部不存在才报 `NOT_FOUND`。
+  **只压一次 undo**，一次 `Ctrl+Z` 能把整批删掉的对象一起拿回来（103 个实测）。
+  不做通配、正则或「删全部」。
+- 组装类四个工具：
+  `duplicate_object` 的 `linked=false` 会复制一份独立 mesh（修改器、父级一起复制），
+  给的 loc/rot/scale 是**覆盖**不是偏移；`rename_object` 只改对象名，mesh 数据名与材质名不跟改；
+  `select_objects` 只是给 `export_glb(selection=true)` 一个入口，选不中的名字进 `not_found` 不整体失败；
+  `set_parent` 默认 `keep_transform=true`，用 `matrix_parent_inverse` 保住世界矩阵，`parent=null` 解父。
+  不做 `join`（不可逆、毁按件修改粒度）。
+- **删对象不删材质**：`obj.data.materials` 里的材质数据块会留在 `bpy.data.materials` 里
   （可能被别的对象共用，贸然删会连带弄坏别人）—— 想清干净得自己用 `execute_blender_code`
   或 Blender 的 Outliner 手动删。
+- `set_object_transform` 的 `relative=true`：位置相加；旋转是**对象局部轴**上的欧拉增量，
+  单位是**度**；缩放逐轴相乘。`relative=false`（默认）完全保持旧行为 —— 绝对 `rotation_euler`
+  仍是 Blender 原生**弧度**，两套单位不要混用。
 - `set_material_color` 写的是 `material.diffuse_color`（Solid 模式视口颜色），
   **不是**节点里的 Base Color；只改节点在 Solid 下什么都看不见。
   材质**按名字复用**：先查 `bpy.data.materials`，有就把槽绑到那个已有数据块，没有才新建 ——
@@ -233,10 +250,10 @@ python -m venv .venv
   {
     "filepath": "…\\低多边形树_九种_v1.blend", "filepath_matches": true,
     "object_count": 31, "objects": ["…"], "objects_truncated": false,
-    "dirty": false, "dirty_source": "none", "addon_version": "0.8.0", "blender_version": "5.3.1",
+    "dirty": false, "dirty_source": "none", "addon_version": "0.9.0", "blender_version": "5.3.1",
     "pump": {"timer_registered": true, "timer_interval": 0.02, "server_running": true},
     "self_check": {"ok": true, "filepath_matches": true, "objects_readable": 31,
-                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.8.0"}
+                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.9.0"}
   }
   ```
 

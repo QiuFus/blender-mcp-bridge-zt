@@ -116,7 +116,8 @@ async def stage_running() -> None:
             tools = {tool.name for tool in (await session.list_tools()).tools}
             expected = {"open_blender", "create_primitive", "delete_object",
                         "set_material_color", "add_modifier", "set_modifier_param",
-                        "set_shading"}
+                        "set_shading", "duplicate_object", "rename_object",
+                        "select_objects", "set_parent"}
             check("tools_listed", expected <= tools, f"missing={sorted(expected - tools)}")
 
             created = await session.call_tool(
@@ -317,6 +318,92 @@ async def stage_running() -> None:
             check("set_shading_flat_with_angle_rejected",
                   is_error(conflict) and "BAD_REQUEST" in text_of(conflict),
                   text_of(conflict)[:200])
+
+            # 批 B：组装类工具（协议层，假桥接只验逻辑分支）
+            for extra in ("P9_B1", "P9_B2"):
+                await session.call_tool("create_primitive", {"type": "cube", "name": extra})
+            batch = await session.call_tool(
+                "delete_object",
+                {"names": ["P9_B1", "P9_B2", "P9_Missing"]},
+            )
+            batch_payload = json.loads(text_of(batch)) if not is_error(batch) else {}
+            check("delete_batch_partial",
+                  batch_payload.get("count") == 2
+                  and batch_payload.get("not_found") == ["P9_Missing"],
+                  text_of(batch)[:220])
+
+            both = await session.call_tool(
+                "delete_object", {"name": "Cube", "names": ["P9_B1"]})
+            check("delete_name_and_names_rejected",
+                  is_error(both) and "BAD_REQUEST" in text_of(both), text_of(both)[:160])
+
+            too_many = await session.call_tool(
+                "delete_object", {"names": [f"N{i}" for i in range(501)]})
+            check("delete_batch_limit",
+                  is_error(too_many) and "BAD_REQUEST" in text_of(too_many)
+                  and "501" in text_of(too_many), text_of(too_many)[:160])
+
+            all_missing = await session.call_tool(
+                "delete_object", {"names": ["P9_NoneA", "P9_NoneB"]})
+            check("delete_batch_all_missing",
+                  is_error(all_missing) and "NOT_FOUND" in text_of(all_missing),
+                  text_of(all_missing)[:160])
+
+            dup = await session.call_tool(
+                "duplicate_object", {"name": "Cube", "new_name": "P9_Copy"})
+            dup_payload = json.loads(text_of(dup)) if not is_error(dup) else {}
+            check("duplicate_object",
+                  dup_payload.get("applied") is True
+                  and dup_payload.get("object") == "P9_Copy"
+                  and (dup_payload.get("mesh") or {}).get("vertices") == 8,
+                  text_of(dup)[:200])
+
+            dup_conflict = await session.call_tool(
+                "duplicate_object", {"name": "Cube", "new_name": "P9_Copy"})
+            check("duplicate_name_exists",
+                  is_error(dup_conflict) and "NAME_EXISTS" in text_of(dup_conflict),
+                  text_of(dup_conflict)[:160])
+
+            renamed = await session.call_tool(
+                "rename_object", {"old_name": "P9_Copy", "new_name": "P9_Leaf"})
+            check("rename_object",
+                  not is_error(renamed)
+                  and json.loads(text_of(renamed)).get("changed") is True,
+                  text_of(renamed)[:160])
+
+            old_name = await session.call_tool("get_object", {"name": "P9_Copy"})
+            check("rename_old_name_not_found",
+                  is_error(old_name) and "NOT_FOUND" in text_of(old_name),
+                  text_of(old_name)[:160])
+
+            selected = await session.call_tool(
+                "select_objects", {"names": ["P9_Leaf", "P7_Circle", "P9_Missing"],
+                                   "mode": "replace"})
+            selected_payload = json.loads(text_of(selected)) if not is_error(selected) else {}
+            check("select_objects",
+                  selected_payload.get("count") == 2
+                  and selected_payload.get("not_found") == ["P9_Missing"]
+                  and selected_payload.get("active") == "P7_Circle",
+                  text_of(selected)[:200])
+
+            parented = await session.call_tool(
+                "set_parent", {"child": "P9_Leaf", "parent": "Cube",
+                               "keep_transform": True})
+            parent_payload = json.loads(text_of(parented)) if not is_error(parented) else {}
+            check("set_parent",
+                  parent_payload.get("applied") is True
+                  and parent_payload.get("parent") == "Cube"
+                  and parent_payload.get("world_before") == parent_payload.get("world_after"),
+                  text_of(parented)[:200])
+
+            relative = await session.call_tool(
+                "set_object_transform",
+                {"name": "P9_Leaf", "location": [1, 0, 0], "relative": True})
+            relative_payload = json.loads(text_of(relative)) if not is_error(relative) else {}
+            check("set_object_transform_relative",
+                  relative_payload.get("applied") is True
+                  and relative_payload.get("relative") is True,
+                  text_of(relative)[:200])
 
 
 async def run_stage(phase: str, stage) -> None:

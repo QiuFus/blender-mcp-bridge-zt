@@ -29,6 +29,10 @@ OP_SET_SHADING = "set_shading"
 OP_SAVE_BLEND = "save_blend"
 OP_EXPORT_GLB = "export_glb"
 OP_OPEN_BLEND = "open_blend"
+OP_DUPLICATE_OBJECT = "duplicate_object"
+OP_RENAME_OBJECT = "rename_object"
+OP_SELECT_OBJECTS = "select_objects"
+OP_SET_PARENT = "set_parent"
 OP_SUBSCRIBE = "subscribe"
 OP_UNSUBSCRIBE = "unsubscribe"
 
@@ -43,10 +47,14 @@ WRITE_OPS = frozenset(
         OP_ADD_MODIFIER,
         OP_SET_MODIFIER_PARAM,
         OP_SET_SHADING,
-    OP_SAVE_BLEND,
-    OP_EXPORT_GLB,
-    # 装载文件把 bpy.data 整个换掉，等于一次彻底的写：暂停期间必须拒
-    OP_OPEN_BLEND,
+        OP_SAVE_BLEND,
+        OP_EXPORT_GLB,
+        # 装载文件把 bpy.data 整个换掉，等于一次彻底的写：暂停期间必须拒
+        OP_OPEN_BLEND,
+        OP_DUPLICATE_OBJECT,
+        OP_RENAME_OBJECT,
+        OP_SELECT_OBJECTS,
+        OP_SET_PARENT,
     }
 )
 

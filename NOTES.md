@@ -339,3 +339,22 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
   几何库。要就用 `icosphere(subdivisions=1)`（12 顶点 / 20 面）或再叠 `decimate`。
 - `check.ps1` 第 20 步直接跑 `geometry_test.py`（真 `blender -b`），判据 `GEOMETRY OK`；
   没有 Blender 时 SKIP 并退出 0，与其它依赖 Blender 的步骤一致。
+## 批 B 组装（0.9.0）实测
+
+- **批量删除一次 undo 能整体回退**（`blender -b` 5.3.1 实测）：建 103 个对象 → 一次
+  `delete_object(names=[...103...])` 返回 `count=103, remaining=0` → 一次 `bpy.ops.ed.undo()`
+  返回 `FINISHED`，对象数回到 103。中间夹一个不存在的名字只进 `not_found`，不整体失败；
+  全部不存在才报 `NOT_FOUND`。批量路径只在成功末尾 `_write_epilogue()` 一次，不逐对象压栈。
+- **duplicate 的 mesh 独立性**：`linked=False` 时复制出的 mesh 数据名会变成 `SrcTree.001`
+  （Blender 自动加后缀），之后再 `rename_object` 只改对象名，数据名仍是 `SrcTree.001`。
+  顶点数源/副本 8/8；修改器（`Subsurf`）与父级一并复制；改副本 scale 不影响源对象矩阵。
+- **relative 旋转的单位**：绝对 `rotation_euler` 仍是 Blender 原生**弧度**（旧行为不动）；
+  `relative=True` 的旋转增量按**度**解释，并且是**对象局部轴**上的增量。实测 90° 后再相对
+  90°：欧拉 z = 180.000005°，四元数 ≈ `[0, 0, 0, 1]`（容差 1e-4）。位置 (5,0,0) 相对 +(1,0,0)
+  得 (6,0,0)；缩放逐轴相乘 2×2=2。
+- **set_parent 保世界矩阵**：`keep_transform=True` 时父子建立前后世界矩阵最大偏差 0.0；
+  `parent=None` 解父同样 0.0；`ParentCube → ChildCube` 的循环请求报 `BAD_REQUEST`。
+- **select + export**：`select_objects` 选 2 个后 `export_glb(selection=true)` 的 GLB 里只有
+  `["SelA", "SelB"]` 两个带 mesh 的节点（2388 B），明显小于全场景导出。
+- `check.ps1` 第 21 步跑 `tests/assembly_test.py`（真 `blender -b`，33 项断言，判据
+  `ASSEMBLY OK`）；没有 Blender 时 SKIP 并退出 0。第 20 步几何断言不退步。
