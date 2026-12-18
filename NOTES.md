@@ -298,6 +298,9 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
 - **`open_blender(file=…)` 的顺序**：自启脚本里是「启用扩展 → `open_mainfile` → `start_server`」。
   顺序反了会先起桥接再换文件，`-b` 冷启动那条用例就抓不到「起来就是那个场景」。
   已有实例在跑时**不重启**，转成 `open_blend(force=False)`：dirty 就拒，让模型显式 `force=True`。
+- **待复现：冷启动带文件后 `current_file.dirty` 偶发 `true`**。3 轮全 `false`，尝试 1 次出现 `true`；
+  怀疑是强杀上一轮 Blender 后马上重跑、复用了旧实例（旧实例里还有未清的账），**没有复现路径，未定性**。
+  下次遇到先看 `dirty_source`（`own` / `is_dirty` / `both`）和 `previous_file`，能区分是自记账没清还是复用。
 - **`_probe_open_state` 是同步 socket 探针**，独立于 `BridgeClient`（那时 asyncio 循环还没起来），
   它返回 `matches_request`（不是 `filepath_matches`），别把插件 op 与启动器探针的键名混用。
 - 端口：open_blend 自检 8820/8821，冷启动 8816/8817，GUI 8815（都不撞用户的 8765/8766）。
