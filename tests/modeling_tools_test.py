@@ -402,8 +402,26 @@ async def stage_running() -> None:
             relative_payload = json.loads(text_of(relative)) if not is_error(relative) else {}
             check("set_object_transform_relative",
                   relative_payload.get("applied") is True
-                  and relative_payload.get("relative") is True,
+                  and relative_payload.get("relative") is True
+                  and relative_payload.get("rotation_input") == "none",
                   text_of(relative)[:200])
+
+            degrees = await session.call_tool(
+                "set_object_transform",
+                {"name": "P9_Leaf", "rotation_deg": [0, 0, 30]})
+            degrees_payload = json.loads(text_of(degrees)) if not is_error(degrees) else {}
+            check("set_object_transform_rotation_deg",
+                  degrees_payload.get("applied") is True
+                  and degrees_payload.get("rotation_input") == "deg",
+                  text_of(degrees)[:200])
+
+            both_rotations = await session.call_tool(
+                "set_object_transform",
+                {"name": "P9_Leaf", "rotation_deg": [0, 0, 30],
+                 "rotation_euler": [0, 0, 0.5235988]})
+            check("set_object_transform_rotation_conflict",
+                  is_error(both_rotations) and "BAD_REQUEST" in text_of(both_rotations),
+                  text_of(both_rotations)[:200])
 
 
 async def run_stage(phase: str, stage) -> None:

@@ -47,7 +47,9 @@
 > `0.9.0` 起能批量组装：`delete_object` 增加 `names`（1–500 条，和 `name` 二选一，一次只压一次
 > undo，部分不存在不整体失败）；新增 `duplicate_object` / `rename_object` / `select_objects` /
 > `set_parent`；`set_object_transform` 增加 `relative=false` 参数（位置相加、旋转按**对象局部轴**
-> 加**度**、缩放逐轴相乘；默认仍是旧的绝对值语义，绝对 `rotation_euler` 仍用原生弧度）。
+> 加增量、缩放逐轴相乘）。旋转口径统一：`rotation_euler` **是弧度**，要度数用 `rotation_deg`
+> （两者只能给一个），绝对/相对都适用，返回 `rotation_input` 标明 `deg` / `rad`。
+> `0.9.1` 修正：0.9.0 的 relative 曾按度解析，现改为弧度，与绝对对齐。
 
 > venv 的位置注意：它在 `mcp_server\` 下面（`mcp_server\.venv\Scripts\python.exe`），
 > 不在仓库根目录。写 `.\venv\...` 会报「找不到文件」。
@@ -89,7 +91,7 @@
    能看到这份返回，就说明 stdio 握手和工具调用这条路是通的。
 2. **桥接通不通**：打开 Blender，3D 视图按 `N` → 侧栏 **MCP Bridge** → 点「启动桥接」。
    再调一次 `bridge_status`，`connected` 应变成 `true`，`addon.version` 与 `server_info.version`
-   都是当前版本（`0.9.0`）。两边不一致 = 装的不是新版，去 `编辑 > 偏好设置 > 扩展` 核对。
+   都是当前版本（`0.9.1`）。两边不一致 = 装的不是新版，去 `编辑 > 偏好设置 > 扩展` 核对。
 3. **中文不乱码**：让 Agent 建一个中文名物体（例如「顽皮少年」），再 `list_objects` 读回来，
    名字要逐字等于「顽皮少年」。看到 `??`、`��`、`\u` 转义，就是编码没对上——
    检查参数里有没有 `-X utf8`，环境变量里有没有把 `PYTHONIOENCODING` 设成 cp936。

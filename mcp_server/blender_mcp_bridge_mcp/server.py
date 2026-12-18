@@ -51,7 +51,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.9.0")
+mcp = MCPServer("blender-mcp-bridge", version="0.9.1")
 
 HUMAN_HINT = "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
 HUMAN_MUST_CALL = "get_human_instructions"
@@ -431,14 +431,18 @@ async def set_object_transform(
     name: str,
     location: list[float] | None = None,
     rotation_euler: list[float] | None = None,
+    rotation_deg: list[float] | None = None,
     scale: list[float] | None = None,
     relative: bool = False,
 ) -> str:
     """改一个对象的变换（结构化写）。
 
-    `relative=False`（默认）是绝对覆盖，行为与旧版一致，rotation_euler 仍是 Blender
-    原生**弧度**；`relative=True` 是增量：location 加上该向量；rotation_euler 是
-    **对象局部轴**上的欧拉增量（**度**，不是世界轴）；scale 逐轴相乘。局部旋转用四元数复合实现（90° 再转 90° = 180°），返回的 euler 是等价分解。
+    `relative=False`（默认）是绝对覆盖，行为与旧版一致；`relative=True` 是增量：
+    location 加上该向量；rotation 是**对象局部轴**上的欧拉增量；scale 逐轴相乘。
+
+    旋转口径统一：`rotation_euler` **始终是弧度**；要按度给就用 `rotation_deg`
+    （内部换算成弧度），两种输入只能给一个，同给报 `BAD_REQUEST`。
+    绝对与相对都适用。返回里的 `rotation_input` 标明本次用的是 `deg` / `rad` / `none`。局部旋转用四元数复合实现（90° 再转 90° = 180°），返回的 euler 是等价分解。
 
     原子性：先把参数全部校验完再落地，失败按旧值整体还原，不会留半截。
     返回里 applied / rolled_back / atomic / relative / scene.changed 说明这次调用到底改了没有。
@@ -450,6 +454,8 @@ async def set_object_transform(
         params["location"] = list(location)
     if rotation_euler is not None:
         params["rotation_euler"] = list(rotation_euler)
+    if rotation_deg is not None:
+        params["rotation_deg"] = list(rotation_deg)
     if scale is not None:
         params["scale"] = list(scale)
     if relative:

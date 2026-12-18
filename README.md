@@ -25,7 +25,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.9.0**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.9.1**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -68,7 +68,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.9.0.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.9.1.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -117,7 +117,7 @@ python -m venv .venv
 | `get_viewport_snapshot` | 按需抓一张高分辨率视口快照（JPEG）；有待读补充指令时额外返回一个文本块 | 只读 |
 | `get_pause_state` | 查询暂停相位、在飞的写操作数、最近一次写的结果 | 只读 |
 | `get_human_instructions` | 取走宿主页面输入的补充指令，**任何时刻可调**（取走即清空） | 只读 |
-| `set_object_transform` | 改一个对象的 location / rotation_euler / scale；`relative=true` 时位置相加、旋转按**对象局部轴**加增量（度）、缩放逐轴相乘；绝对模式仍是 Blender 原生弧度 | 写（结构化，原子） |
+| `set_object_transform` | 改一个对象的 location / rotation_euler / rotation_deg / scale；`rotation_euler` 是**弧度**，`rotation_deg` 是度（两者只能给一个）；`relative=true` 时位置相加、旋转按**对象局部轴**加增量（弧度）、缩放逐轴相乘 | 写（结构化，原子） |
 | `create_primitive` | 建 cube / sphere / cylinder / plane / cone / icosphere / circle，按类型开放参数（`params`），重名报 `NAME_EXISTS` | 写（结构化，原子） |
 | `delete_object` | 按 `name` 单删或按 `names` 批量删（1–500 条）；相机/灯光要 `force=true`；批量里允许部分不存在，一次调用只压一次 undo | 写（结构化，原子） |
 | `duplicate_object` | 复制对象到同一 collection，可带新的 loc/rot/scale；`linked=false` 时网格数据独立，修改器与父级一并复制 | 写（结构化，原子） |
@@ -170,9 +170,11 @@ python -m venv .venv
 - **删对象不删材质**：`obj.data.materials` 里的材质数据块会留在 `bpy.data.materials` 里
   （可能被别的对象共用，贸然删会连带弄坏别人）—— 想清干净得自己用 `execute_blender_code`
   或 Blender 的 Outliner 手动删。
-- `set_object_transform` 的 `relative=true`：位置相加；旋转是**对象局部轴**上的欧拉增量，
-  单位是**度**；缩放逐轴相乘。`relative=false`（默认）完全保持旧行为 —— 绝对 `rotation_euler`
-  仍是 Blender 原生**弧度**，两套单位不要混用。
+- `set_object_transform` 的旋转口径：`rotation_euler` **一律是弧度**（绝对/相对都一样）；
+  要按度给就用 `rotation_deg`（内部 ×π/180），两种输入同给报 `BAD_REQUEST`。
+  `relative=true` 时位置相加、旋转是**对象局部轴**上的弧度增量、缩放逐轴相乘；
+  `relative=false`（默认）是绝对覆盖，旧行为不变。返回的 `rotation_input` 标明本次用的是
+  `deg` / `rad` / `none`。**不要把度当弧度塞进 `rotation_euler`**：小角度会静默偏小。
 - `set_material_color` 写的是 `material.diffuse_color`（Solid 模式视口颜色），
   **不是**节点里的 Base Color；只改节点在 Solid 下什么都看不见。
   材质**按名字复用**：先查 `bpy.data.materials`，有就把槽绑到那个已有数据块，没有才新建 ——
@@ -250,10 +252,10 @@ python -m venv .venv
   {
     "filepath": "…\\低多边形树_九种_v1.blend", "filepath_matches": true,
     "object_count": 31, "objects": ["…"], "objects_truncated": false,
-    "dirty": false, "dirty_source": "none", "addon_version": "0.9.0", "blender_version": "5.3.1",
+    "dirty": false, "dirty_source": "none", "addon_version": "0.9.1", "blender_version": "5.3.1",
     "pump": {"timer_registered": true, "timer_interval": 0.02, "server_running": true},
     "self_check": {"ok": true, "filepath_matches": true, "objects_readable": 31,
-                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.9.0"}
+                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.9.1"}
   }
   ```
 

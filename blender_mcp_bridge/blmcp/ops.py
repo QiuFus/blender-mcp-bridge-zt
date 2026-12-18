@@ -17,7 +17,7 @@ import bpy
 
 from . import capture, fingerprint, paths, protocol, state
 
-ADDON_VERSION = "0.9.0"
+ADDON_VERSION = "0.9.1"
 
 # ---- dirty 的两本账 -------------------------------------------------------
 # 所有写操作走 bmesh / 属性直赋，**绕过 undo 系统**，所以 `bpy.data.is_dirty` 一直是 False
@@ -245,8 +245,12 @@ def op_set_object_transform(params: dict) -> dict:
     能保证原子性是因为：先把三类参数全部解析校验完，再逐项赋值；赋值阶段若抛异常，
     用事先存下的旧值整体还原。整个过程在主线程一口气跑完，中途不可能被暂停打断。
 
+    旋转口径统一：`rotation_euler` 始终是 Blender 原生**弧度**；要按度给就用 `rotation_deg`，
+    内部换算成弧度后与 `rotation_euler` 走同一条路径。两个都给直接 `BAD_REQUEST`。
+    绝对/相对都适用。返回里的 `rotation_input` 标明本次用的是 `deg` / `rad` / `none`。
+
     `relative=True` 时是增量语义：location 是当前位置加上该向量；rotation 是**对象局部轴**
-    上的欧拉增量（度），不是世界轴；scale 是逐轴相乘。默认 `False` 保持旧的绝对行为。
+    上的欧拉增量（弧度，与绝对对齐），不是世界轴；scale 是逐轴相乘。默认 `False` 保持旧的绝对行为。
     """
     name = params.get("name")
     if not name:
@@ -256,14 +260,25 @@ def op_set_object_transform(params: dict) -> dict:
         raise protocol.BridgeError("NOT_FOUND", f"场景里没有名为 {name} 的对象")
 
     relative = bool(params.get("relative"))
+    has_deg = params.get("rotation_deg") is not None
+    has_rad = params.get("rotation_euler") is not None
+    if has_deg and has_rad:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", "rotation_euler 与 rotation_deg 只能给一个（弧度或度）"
+        )
+    rotation_input = "deg" if has_deg else ("rad" if has_rad else "none")
     targets = {}
     for key in TRANSFORM_KEYS:
         value = _read_triplet(params, key)
         if value is not None:
             targets[key] = value
+    if has_deg:
+        degrees = _read_triplet(params, "rotation_deg")
+        if degrees is not None:
+            targets["rotation_euler"] = tuple(math.radians(v) for v in degrees)
     if not targets:
         raise protocol.BridgeError(
-            "BAD_REQUEST", "至少给 location / rotation_euler / scale 之一"
+            "BAD_REQUEST", "至少给 location / rotation_euler / rotation_deg / scale 之一"
         )
 
     before = {key: tuple(float(v) for v in getattr(obj, key)) for key in targets}
@@ -275,9 +290,9 @@ def op_set_object_transform(params: dict) -> dict:
             if "location" in targets:
                 obj.location = Vector(obj.location) + Vector(targets["location"])
             if "rotation_euler" in targets:
-                # 局部轴增量：q_new = q_old @ q_delta。欧拉分量按 XYZ 分解回去，
-                # 所以 90° 再转 90° 得到 180°，与四元数结果一致。
-                delta = Euler(tuple(math.radians(v) for v in targets["rotation_euler"]), "XYZ")
+                # 局部轴增量：q_new = q_old @ q_delta。rotation_euler 已是弧度，
+                # 欧拉增量直接用 Euler(..., "XYZ") 构造，不再做度→弧度换算。
+                delta = Euler(tuple(targets["rotation_euler"]), "XYZ")
                 composed = obj.rotation_euler.to_quaternion() @ delta.to_quaternion()
                 obj.rotation_euler = composed.to_euler("XYZ")
             if "scale" in targets:
@@ -317,6 +332,7 @@ def op_set_object_transform(params: dict) -> dict:
         "rolled_back": False,
         "atomic": True,
         "relative": relative,
+        "rotation_input": rotation_input,
         "before": {key: list(value) for key, value in before.items()},
         "after": {key: list(value) for key, value in after.items()},
         **_write_epilogue(),

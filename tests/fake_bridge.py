@@ -24,7 +24,7 @@ TINY_JPEG = base64.b64decode(
 )
 
 
-FAKE_VERSION = "0.9.0"
+FAKE_VERSION = "0.9.1"
 
 
 def scene_state() -> dict:
@@ -87,12 +87,22 @@ def write_result(params: dict) -> dict:
         PAUSE["writes_rejected"] += 1
         return {"ok": False, "error": {"code": "AI_PAUSED",
                                        "message": "用户已请求暂停：暂停期间不接受写操作"}}
+    if params.get("rotation_deg") is not None and params.get("rotation_euler") is not None:
+        return {"ok": False, "error": {
+            "code": "BAD_REQUEST",
+            "message": "rotation_euler 与 rotation_deg 只能给一个（弧度或度）"}}
     PAUSE["writes_applied"] += 1
     PAUSE["last_write"] = {"op": "set_object_transform", "ok": True, "applied": True}
+    rotation_input = "none"
+    if params.get("rotation_deg") is not None:
+        rotation_input = "deg"
+    elif params.get("rotation_euler") is not None:
+        rotation_input = "rad"
     return {"ok": True, "result": {
         "object": params.get("name"),
         "applied": True,
         "relative": bool(params.get("relative", False)),
+        "rotation_input": rotation_input,
         "rolled_back": False,
         "atomic": True,
         "before": {"location": [0, 0, 0]},

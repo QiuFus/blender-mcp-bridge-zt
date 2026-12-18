@@ -186,21 +186,71 @@ def stage_relative_transform() -> None:
            json.dumps({"location": location, "relative": moved.get("relative")},
                       ensure_ascii=False))
 
-    # 绝对 rotation_euler 保持 Blender 原生弧度（旧行为）；relative 增量用度。
+    # 绝对 rotation_euler 保持 Blender 原生弧度；relative 增量也用弧度（0.9.1 起对齐）。
     ops.op_set_object_transform({"name": "RelCube",
                                  "rotation_euler": [0, 0, math.pi / 2]})
     rotated = ops.op_set_object_transform(
-        {"name": "RelCube", "rotation_euler": [0, 0, 90], "relative": True})
+        {"name": "RelCube", "rotation_euler": [0, 0, 1.5707963], "relative": True})
     obj = bpy.data.objects["RelCube"]
     euler = _euler_components(obj)
     quat = list(obj.rotation_euler.to_quaternion())
     expected = [0.0, 0.0, 0.0, 1.0]
     record("relative_rotation_local_axis",
-           abs(euler[2] - 180.0) < 1e-4,
-           json.dumps({"euler_deg": euler, "quat": quat}, ensure_ascii=False))
+           abs(euler[2] - 180.0) < 1e-4 and rotated.get("rotation_input") == "rad",
+           json.dumps({"euler_deg": euler, "quat": quat,
+                       "rotation_input": rotated.get("rotation_input")},
+                      ensure_ascii=False))
     record("relative_rotation_quaternion",
            all(abs(a - b) < 1e-4 for a, b in zip(quat, expected)),
            json.dumps({"quat": quat, "expected": expected}, ensure_ascii=False))
+
+    # 同一次相对调用累计：1.5707963 rad → 90°；再来一次 → 180°。
+    ops.op_create_primitive({"type": "cube", "name": "RadCube"})
+    first = ops.op_set_object_transform(
+        {"name": "RadCube", "rotation_euler": [0, 0, 1.5707963], "relative": True})
+    first_euler = _euler_components(bpy.data.objects["RadCube"])
+    record("relative_radians_90",
+           abs(first_euler[2] - 90.0) < 1e-4,
+           json.dumps({"euler_deg": first_euler}, ensure_ascii=False))
+    second = ops.op_set_object_transform(
+        {"name": "RadCube", "rotation_euler": [0, 0, 1.5707963], "relative": True})
+    second_euler = _euler_components(bpy.data.objects["RadCube"])
+    record("relative_radians_180",
+           abs(second_euler[2] - 180.0) < 1e-4,
+           json.dumps({"euler_deg": second_euler,
+                       "rotation_input": second.get("rotation_input")},
+                      ensure_ascii=False))
+
+    # rotation_deg=30 与 rotation_euler=0.5235988 等效（同一对象两次绝对设置，比对 after）。
+    ops.op_create_primitive({"type": "cube", "name": "OffCube"})
+    by_deg = ops.op_set_object_transform(
+        {"name": "OffCube", "rotation_deg": [0, 0, 30]})
+    by_rad = ops.op_set_object_transform(
+        {"name": "OffCube", "rotation_euler": [0, 0, 0.5235988]})
+    delta = max(abs(float(a) - float(b))
+                for a, b in zip(by_deg["after"]["rotation_euler"],
+                                by_rad["after"]["rotation_euler"]))
+    record("rotation_deg_equals_radians",
+           delta < 1e-4 and by_deg.get("rotation_input") == "deg"
+           and by_rad.get("rotation_input") == "rad",
+           json.dumps({"delta": delta, "deg_input": by_deg.get("rotation_input"),
+                       "rad_input": by_rad.get("rotation_input")},
+                      ensure_ascii=False))
+
+    both = expect_error(
+        ops.op_set_object_transform,
+        {"name": "OffCube", "rotation_deg": [0, 0, 30],
+         "rotation_euler": [0, 0, 0.5235988]})
+    record("rotation_deg_and_euler_rejected", both.get("code") == "BAD_REQUEST",
+           json.dumps(both, ensure_ascii=False)[:160])
+
+    # 绝对值回归：rotation_euler=[0,0,1.5708] 必须原样存 1.5708，不做任何换算。
+    ops.op_set_object_transform({"name": "OffCube",
+                                 "rotation_euler": [0, 0, 1.5708]})
+    stored = float(bpy.data.objects["OffCube"].rotation_euler[2])
+    record("absolute_rotation_is_radians",
+           abs(stored - 1.5708) < 1e-6,
+           json.dumps({"stored": stored}, ensure_ascii=False))
 
     ops.op_set_object_transform({"name": "RelCube", "scale": [2, 2, 2], "relative": True})
     record("relative_scale_multiplies",

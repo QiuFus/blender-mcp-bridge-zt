@@ -542,7 +542,7 @@ if ($Blender) {
     Set-Content -LiteralPath $assemblyLog -Value $output -Encoding utf8
     if ($output -match 'ASSEMBLY OK') {
         $passed = ([regex]::Matches($output, '"ok": true')).Count
-        Write-Pass "组装断言全绿（$passed 项：103 个批量删一次 undo 回 103、复制 8/8 顶点、改名冲突、相对 5→6 与 90+90、选 2 个导出、设父世界矩阵 0 偏差）"
+        Write-Pass "组装断言全绿（$passed 项：103 个批量删一次 undo 回 103、复制 8/8 顶点、改名冲突、相对 5→6、相对弧度 90/180、deg 与 rad 等效、同给拒绝、绝对值仍是 1.5708、选 2 个导出、设父世界矩阵 0 偏差）"
     }
     else {
         Write-Fail '组装断言没过（批量删除 / 复制 / 改名 / 相对变换 / 选择导出 / 设父有一项不对）'

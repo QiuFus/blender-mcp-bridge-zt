@@ -348,13 +348,16 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
 - **duplicate 的 mesh 独立性**：`linked=False` 时复制出的 mesh 数据名会变成 `SrcTree.001`
   （Blender 自动加后缀），之后再 `rename_object` 只改对象名，数据名仍是 `SrcTree.001`。
   顶点数源/副本 8/8；修改器（`Subsurf`）与父级一并复制；改副本 scale 不影响源对象矩阵。
-- **relative 旋转的单位**：绝对 `rotation_euler` 仍是 Blender 原生**弧度**（旧行为不动）；
-  `relative=True` 的旋转增量按**度**解释，并且是**对象局部轴**上的增量。实测 90° 后再相对
-  90°：欧拉 z = 180.000005°，四元数 ≈ `[0, 0, 0, 1]`（容差 1e-4）。位置 (5,0,0) 相对 +(1,0,0)
-  得 (6,0,0)；缩放逐轴相乘 2×2=2。
+- **旋转的单位（0.9.1 已统一）**：`rotation_euler` 无论绝对还是相对，**一律是弧度**；
+  要度数用 `rotation_deg`（内部 ×π/180，两种只能给一个，同给 `BAD_REQUEST`），返回
+  `rotation_input` 标明 `deg` / `rad` / `none`。**0.9.0 的 relative 曾按度解析，与绝对（弧度）
+  不一致，0.9.1 已删掉内部 `math.radians`、改为直接用 `Euler(..., "XYZ")` 构造局部轴增量。**
+  实测：相对传 `1.5707963` 两次 → 90.0° / 180.0°（容差 1e-4）；`rotation_deg=30` 与
+  `rotation_euler=0.5235988` 的 after 完全相同；绝对 `rotation_euler=[0,0,1.5708]` 仍原样存
+  `1.5708`。位置 (5,0,0) 相对 +(1,0,0) 得 (6,0,0)；缩放逐轴相乘 2×2=2。
 - **set_parent 保世界矩阵**：`keep_transform=True` 时父子建立前后世界矩阵最大偏差 0.0；
   `parent=None` 解父同样 0.0；`ParentCube → ChildCube` 的循环请求报 `BAD_REQUEST`。
 - **select + export**：`select_objects` 选 2 个后 `export_glb(selection=true)` 的 GLB 里只有
   `["SelA", "SelB"]` 两个带 mesh 的节点（2388 B），明显小于全场景导出。
-- `check.ps1` 第 21 步跑 `tests/assembly_test.py`（真 `blender -b`，33 项断言，判据
+- `check.ps1` 第 21 步跑 `tests/assembly_test.py`（真 `blender -b`，38 项断言，判据
   `ASSEMBLY OK`）；没有 Blender 时 SKIP 并退出 0。第 20 步几何断言不退步。
