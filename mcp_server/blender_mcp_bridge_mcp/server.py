@@ -50,7 +50,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.6.0")
+mcp = MCPServer("blender-mcp-bridge", version="0.6.1")
 
 HUMAN_HINT = "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
 HUMAN_MUST_CALL = "get_human_instructions"

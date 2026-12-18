@@ -133,6 +133,29 @@ def write_call(session, location):
     return session.call_tool("set_object_transform", {"name": "Cube", "location": location})
 
 
+async def stage_t0_shape(session) -> None:
+    """t=0 形状：刚起、模型一次工具都没调时，/state 的键与值都必须是事实。
+
+    这条是 INBOX 补的：以前 calls_since_pending / last_call_at 要等第一次工具调用才出现，
+    页面用 `|| 0` 兜住，线上不炸，但"数字必须是事实"在这个时刻没做到。
+    """
+    state = host_state()
+    wanted = ("pending_instructions", "pending_since", "seen_at", "last_taken_at",
+              "last_call_at", "calls_since_pending")
+    missing = [key for key in wanted if key not in state]
+    print("  t=0 /state          = " + json.dumps(
+        {key: state.get(key) for key in wanted}, ensure_ascii=False))
+    check("t0_state_keys", not missing, "缺键：" + ", ".join(missing))
+    check("t0_state_zeros",
+          state.get("pending_instructions") == 0
+          and state.get("calls_since_pending") == 0
+          and not state.get("last_call_at")
+          and not state.get("seen_at")
+          and not state.get("pending_since")
+          and not state.get("last_taken_at"),
+          json.dumps({key: state.get(key) for key in wanted}, ensure_ascii=False))
+
+
 async def stage_delivery(session) -> None:
     status = json.loads(text_of(await session.call_tool("bridge_status", {})))
     gate = status.get("human_gate") or {}
@@ -285,6 +308,8 @@ def main() -> int:
 
     fake = start_fake_bridge()
     try:
+        # 先验 t=0 形状：这一轮开始前不要有任何工具调用
+        asyncio.run(with_server([], stage_t0_shape))
         asyncio.run(with_server([], stage_delivery))
         # 收件箱里此时是空的；种一条，然后整个进程退出 = 「连接器重启」
         asyncio.run(with_server([], stage_seed_restart))

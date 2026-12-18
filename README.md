@@ -24,7 +24,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.6.0**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.6.1**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -67,7 +67,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.6.0.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.6.1.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -249,7 +249,8 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 `已送出·未取走`（见过但没调 `get_human_instructions`）→ `已读取`（显示 `HH:MM:SS`）。
 未读超过 30 秒变黄，并写明"Agent 还没取走（已等 N 秒，期间调用 M 次工具）"。
 
-**出问题时怎么判（`/state` 三个字段）：**
+**出问题时怎么判（`/state` 三个字段）：** 这三个键在**服务器刚起、模型一次工具都没调**的时候也必须存在且为 `0`
+（不是缺键、不是 `null`）—— 页面拿"键在不在"判断会漏，拿 `|| 0` 兜住又是在掩盖问题。
 
 | 现象 | 结论 |
 | --- | --- |
@@ -260,6 +261,10 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 **诚实边界（这条必须让用户知道）**：指令是在**模型下一次工具调用**时才送达的。如果这一轮已经结束、
 模型不再调工具，它就躺在队列里 —— 需要用户在对话框里再说一句，把模型重新叫起来，piggyback 才会出现。
 宿主页面在输入框下方写了这句提示，别把它当成"发出去就一定立刻生效"。
+
+**页面自己连上没有，也有单独的灯。** 头部两个药丸：一个是 Blender 的暂停相位（`IDLE` / `RUNNING` / `PAUSED`），
+另一个是 `SSE` 连接状态（`SSE 未连接` → `SSE 已连接` → 断开时 `SSE 断开`）。0.6.0 只有相位药丸，
+而它要等第一帧才变，于是"没连上"和"连上了但还没画面"长得一模一样 —— 用户被这个骗过一次。
 
 ## 实时预览怎么工作
 
@@ -282,12 +287,18 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 `bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟是手动 pump 的，
 覆盖不到 timers 这一层）。
 
-`check.ps1` 依次校验 16 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
+`check.ps1` 依次校验 17 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
 暂停状态机 + 写操作 + 四个建模工具 + 存盘/导出，43 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，
 不需要 Blender，16 项断言）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio
 行上限把读循环打死）、宿主页面 SSE 结构、相位馈值、中文名 stdio 往返（cp936 环境下横幅必须报 UTF-8）、
 建模工具协议与错误分支、`open_blender` 复用与端口占用、写文件白名单与宿主页面端口冲突、
-补充指令送达与写操作硬闸（16 项断言）、读也挡一拍与收件箱落盘（20 项断言）。全部通过才返回 0。
+补充指令送达与写操作硬闸（16 项断言）、读也挡一拍与收件箱落盘（22 项断言）、**宿主页面脚本能跑**
+（`node --check` + `vm` 里用最小 DOM 桩真执行：EventSource 构造、三个回调、发送按钮 onclick、
+2 秒 tick、`onopen` 之后 SSE 药丸变成"已连接"。PATH 里没有 node 时打印 SKIP 不算失败）。全部通过才返回 0。
+
+> **"页面返回 200、HTML 里有那串字"不算验过页面。** 0.6.0 就是这样被推上去的：`index.html` 里一行
+> 多余的 `};` 让整个 `<script>` SyntaxError，浏览器一行都没执行，药丸永久"未连接"、预览不出、
+> 发送按钮点不动 —— 而当时 16 步自检全绿。
 
 自检期间 `BLMCP_INBOX_FILE` 被指到临时目录，不会读到你真实的未读，也不会往真实收件箱里写东西。
 

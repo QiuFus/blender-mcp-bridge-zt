@@ -42,8 +42,14 @@ class HostWeb:
         # 收件箱落盘：进程重启后未读还在（否则用户以为发了，其实没了）
         self.inbox = Inbox()
         # server 每次工具调用会往这里写可观测字段（last_call_at / calls_since_pending / seen_at），
-        # /state 直接摊开给页面看
-        self.extra_state: dict = {}
+        # /state 直接摊开给页面看。
+        # 初值必须给出来：模型一次工具都没调时，缺键会让 /state 的形状随"调没调过工具"改变，
+        # 「数字必须是事实」这条在这个时刻就做不到（页面用 `|| 0` 兜住了，但那是掩盖）。
+        self.extra_state: dict = {
+            "last_call_at": 0.0,
+            "calls_since_pending": 0,
+            "seen_at": 0.0,
+        }
         # 最近一次「Agent 取走指令」的时间戳：页面靠它显示「已被 Agent 读取 HH:MM:SS」
         self.last_taken_at: float = 0.0
         self.on_stream_wanted = None  # 由 server 注入：回调 (bool) -> None

@@ -23,6 +23,10 @@
   .pill.RUNNING { background: #14432a; color: #62d98b; }
   .pill.PAUSED { background: #4a3213; color: #f0b45f; }
   .pill.PAUSE_REQUESTED { background: #4a3213; color: #f0b45f; }
+  /* SSE 连接状态单独一个药丸：连上了但还没帧 ≠ 没连上，两者不能共用同一个显示 */
+  .pill.link { background: #2b2f36; color: #8b929c; font-weight: 500; }
+  .pill.link.ok { background: #14432a; color: #62d98b; }
+  .pill.link.bad { background: #4a1d1d; color: #ff8f8f; }
   .meta { margin-left: auto; color: #8b929c; font-size: 12px; display: flex; gap: 16px; }
   main { flex: 1; display: flex; min-height: 0; }
   .stage {
@@ -66,6 +70,7 @@
 <header>
   <h1>Blender MCP Bridge</h1>
   <span class="pill" id="status">未连接</span>
+  <span class="pill link" id="link">SSE 未连接</span>
   <span class="meta">
     <span id="fps">— fps</span>
     <span id="latency">— ms</span>
@@ -104,6 +109,7 @@
   const stage = document.getElementById("stage");
   const empty = document.getElementById("empty");
   const statusEl = document.getElementById("status");
+  const linkEl = document.getElementById("link");
   const fpsEl = document.getElementById("fps");
   const latencyEl = document.getElementById("latency");
   const seqEl = document.getElementById("seq");
@@ -203,8 +209,18 @@
 
   function connect() {
     const source = new EventSource("/events");
-    source.onopen = () => log("已连接到宿主");
-    source.onerror = () => { setStatus("未连接"); };
+    source.onopen = () => {
+      // 连上了就先给信号。原来这里只写日志，药丸要等第一帧才变 ——
+      // 于是"没连上"和"连上了但还没画面"长得一模一样，用户被这个骗过一次。
+      linkEl.textContent = "SSE 已连接";
+      linkEl.className = "pill link ok";
+      log("SSE 已连接，等第一帧");
+    };
+    source.onerror = () => {
+      setStatus("未连接");
+      linkEl.textContent = "SSE 断开";
+      linkEl.className = "pill link bad";
+    };
     source.onmessage = (event) => {
       let payload;
       try { payload = JSON.parse(event.data); } catch (e) { return; }
