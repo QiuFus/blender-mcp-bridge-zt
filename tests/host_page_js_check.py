@@ -10,14 +10,21 @@
      断言 EventSource 构造了一次且 URL 是 /events、onopen/onerror/onmessage 都绑上、
      发送按钮的 onclick 绑上、2 秒 tick 注册了、`onopen` 之后 SSE 药丸真的变成"已连接"。
 
-node 不在 PATH 时打印 `HOST_PAGE_JS SKIP`（退出码 0，不算失败）—— 这是刻意不硬依赖 node。
+node 的解析规则（与 `check.ps1` 的 `-NodeExe` / `BLMCP_NODE` 一致，这里是同一条规则的第二道）：
+  1. `--node <路径>`（check.ps1 透传）
+  2. 环境变量 `BLMCP_NODE`
+  3. PATH 里的 `node`
+  4. 都没有 → 打印 `HOST_PAGE_JS SKIP`、退出 0
+  明确给了路径但文件不存在 → `[FAIL]`、退出 1，**不回退 PATH**（静默回退等于把打错的路径当能用）。
+  （`BLMCP_PAGE_INDEX` 可指定别的 HTML，负向自检靠它，不碰真实文件。）
 
-    python tests/host_page_js_check.py
+    python tests/host_page_js_check.py [--node <node.exe>]
 成功打印 HOST_PAGE_JS OK，失败非 0 退出。
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shutil
@@ -130,7 +137,27 @@ def check(name: str, ok: bool, detail: str = "") -> None:
         FAILURES.append(f"{name}: {detail}")
 
 
+def resolve_node(explicit: str) -> tuple[str | None, str]:
+    """返回 (node 路径, 说明)。显式路径不存在时抛 SystemExit —— 规则见文件头。"""
+    given = explicit or os.environ.get("BLMCP_NODE") or ""
+    if given:
+        path = Path(given)
+        if not path.is_file():
+            print(f"  [FAIL] node_missing 指定的 node 不存在：{given}（按规则不回退 PATH）")
+            print("HOST_PAGE_JS FAIL")
+            raise SystemExit(1)
+        return str(path), "显式指定"
+    found = shutil.which("node")
+    if not found:
+        return None, "PATH 里没有 node"
+    return found, "PATH"
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="宿主页面脚本自检")
+    parser.add_argument("--node", default="", help="node 可执行文件路径（不填则按 PATH / BLMCP_NODE）")
+    args = parser.parse_args()
+
     if not INDEX.is_file():
         print(f"  [FAIL] index.html 不在：{INDEX}")
         print("HOST_PAGE_JS FAIL")
@@ -148,12 +175,12 @@ def main() -> int:
     check("link_pill_in_markup",
           'id="link"' in html and "SSE 未连接" in html, "HTML 里没有 #link 药丸或初始文案")
 
-    node = shutil.which("node")
+    node, source = resolve_node(args.node)
     if not node:
-        print("  [skip] 没在 PATH 里找到 node —— 页面脚本的自检跳过（不硬依赖 node）")
+        print(f"  [skip] {source} —— 页面脚本的自检跳过（不硬依赖 node）")
         print("HOST_PAGE_JS SKIP")
         return 0
-    print(f"  node = {node}")
+    print(f"  node = {node}（来源：{source}）")
 
     workdir = Path(tempfile.mkdtemp(prefix="blmcp_pagejs_"))
     script_path = workdir / "page.js"

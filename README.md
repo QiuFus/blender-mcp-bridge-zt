@@ -281,7 +281,19 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 .\check.ps1                       # 只跑后台测试（不弹窗）
 .\check.ps1 -Gui                  # 额外跑两条 GUI 用例，会短暂打开 Blender 窗口
 .\check.ps1 -Blender "C:\path\to\blender.exe"   # 自动探测不到时才需要
+.\check.ps1 -NodeExe "C:\path\to\node.exe"      # 第 17 步要用真 JS 引擎，给 node 路径
 ```
+
+第 17 步（宿主页面脚本）需要一个 node 才能真跑。node 的解析顺序固定为：
+
+1. `-NodeExe <路径>`
+2. 环境变量 `BLMCP_NODE`
+3. `PATH` 里的 `node`
+4. 都没有 → 第 17 步打印 **SKIP**，其余 16 步照跑，整体退出码仍是 0
+
+`check.ps1` 不硬依赖 node：没有时只是少验一条。但**给了路径却不给对的**不算"兼容"——`-NodeExe`
+或 `BLMCP_NODE` 指到一个不存在的文件时，第 17 步直接 **FAIL**、整体返回 1，**不会悄悄回退 PATH**
+（静默回退会把打错的路径当成能用，比直接跳过更坑）。
 
 `-Gui` 的两条：抓帧推流一条，写链路一条。后者**不手动推主线程队列**，让 Blender 自己的
 `bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟是手动 pump 的，
@@ -294,7 +306,8 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 建模工具协议与错误分支、`open_blender` 复用与端口占用、写文件白名单与宿主页面端口冲突、
 补充指令送达与写操作硬闸（16 项断言）、读也挡一拍与收件箱落盘（22 项断言）、**宿主页面脚本能跑**
 （`node --check` + `vm` 里用最小 DOM 桩真执行：EventSource 构造、三个回调、发送按钮 onclick、
-2 秒 tick、`onopen` 之后 SSE 药丸变成"已连接"。PATH 里没有 node 时打印 SKIP 不算失败）。全部通过才返回 0。
+2 秒 tick、`onopen` 之后 SSE 药丸变成"已连接"。node 按上面四条顺序解析，没有就 SKIP 不算失败）。
+全部通过才返回 0。
 
 > **"页面返回 200、HTML 里有那串字"不算验过页面。** 0.6.0 就是这样被推上去的：`index.html` 里一行
 > 多余的 `};` 让整个 `<script>` SyntaxError，浏览器一行都没执行，药丸永久"未连接"、预览不出、

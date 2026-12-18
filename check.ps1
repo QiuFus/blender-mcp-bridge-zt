@@ -14,17 +14,28 @@
       4. 本仓库及其上 5 层父目录下的 Tools\Blender-*\blender.exe（便携安装惯例）
       5. Windows 常规安装位置 C:\Program Files\Blender Foundation\Blender*\blender.exe
       6. macOS / Linux 常见路径（/Applications/Blender.app/...、/usr/bin/blender 等）
+
+    node 只用于第 17 步（宿主页面脚本自检），解析顺序：
+      1. -NodeExe 参数
+      2. 环境变量 BLMCP_NODE
+      3. PATH 里的 node
+      4. 都没有 → 第 17 步打印 SKIP，整体仍返回 0（**不硬依赖 node**）
+    参数或环境变量**明确给了路径但文件不存在** → 第 17 步直接 FAIL 并返回 1，
+    **不回退 PATH**（静默回退会把打错的路径当成"能用"，等于没验）。
 .EXAMPLE
     .\check.ps1
 .EXAMPLE
     .\check.ps1 -Gui
 .EXAMPLE
     .\check.ps1 -Blender "D:\apps\blender-4.2\blender.exe"
+.EXAMPLE
+    .\check.ps1 -NodeExe "C:\Tools\node\node.exe"
 #>
 [CmdletBinding()]
 param(
     [string]$Blender = '',
     [string]$Python = '',
+    [string]$NodeExe = '',
     [switch]$Gui
 )
 
@@ -139,6 +150,25 @@ function Resolve-Python([string]$explicit) {
     $cmd = Get-Command py -ErrorAction SilentlyContinue
     if ($cmd) { return @{ Path = $cmd.Source; Source = 'py 启动器' } }
     return @{ Error = '没找到 Python：装一个 3.10+，或在 mcp_server 下建 .venv' }
+}
+
+function Resolve-Node([string]$explicit) {
+    # 明确给了路径（参数或环境变量）就不允许回退 PATH：打错的路径要当场报出来
+    if ($explicit) {
+        if (Test-Path -LiteralPath $explicit -PathType Leaf) {
+            return @{ Path = (Resolve-Path -LiteralPath $explicit).Path; Source = '-NodeExe 参数' }
+        }
+        return @{ Error = "指定的 node 不存在：$explicit（按规则不回退 PATH，请检查路径）" }
+    }
+    if ($env:BLMCP_NODE) {
+        if (Test-Path -LiteralPath $env:BLMCP_NODE -PathType Leaf) {
+            return @{ Path = (Resolve-Path -LiteralPath $env:BLMCP_NODE).Path; Source = '环境变量 BLMCP_NODE' }
+        }
+        return @{ Error = "环境变量 BLMCP_NODE 指向的 node 不存在：$($env:BLMCP_NODE)（按规则不回退 PATH）" }
+    }
+    $cmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($cmd) { return @{ Path = $cmd.Source; Source = 'PATH' } }
+    return @{ Skip = $true; Reason = 'PATH 里没有 node（页面脚本自检不硬依赖 node）' }
 }
 
 # ---------------------------------------------------------------------------
@@ -418,14 +448,26 @@ if ($Py) {
 }
 
 Write-Step '17/17 宿主页面脚本能跑（真 JS 引擎；没有 node 就跳过）'
-if ($Py) {
+$nodeResolved = Resolve-Node $NodeExe
+if ($nodeResolved.Error) {
+    # 明确给了路径却不存在：直接判失败，不回退 PATH（否则"打错的路径"也会被当成通过）
+    Write-Fail $nodeResolved.Error
+}
+elseif ($Py) {
     $pageTest = Join-Path $Tests 'host_page_js_check.py'
-    $output = Invoke-Capture $Py @($pageTest)
+    $pageArgs = @($pageTest)
+    if ($nodeResolved.Path) {
+        Write-Host ("  node：{0}（来源：{1}）" -f $nodeResolved.Path, $nodeResolved.Source) -ForegroundColor DarkGray
+        $pageArgs = @($pageTest, '--node', $nodeResolved.Path)
+    } else {
+        Write-Host ("  node：未指定（{0}）" -f $nodeResolved.Reason) -ForegroundColor DarkGray
+    }
+    $output = Invoke-Capture $Py $pageArgs
     if ($output -match 'HOST_PAGE_JS OK') {
         Write-Pass 'node --check 语法通过 + vm 里真执行（EventSource/三个回调/onclick/2 秒 tick/onopen 信号）'
     }
     elseif ($output -match 'HOST_PAGE_JS SKIP') {
-        Write-Skip '跳过：PATH 里没有 node（页面脚本自检不硬依赖 node）'
+        Write-Skip '跳过：没有 node（页面脚本自检不硬依赖 node；想跑就用 -NodeExe 或设 BLMCP_NODE 指过去）'
     }
     else {
         Write-Fail '宿主页面脚本跑不起来（0.6.0 就是这样被推上去的：一行 }; 整页 SyntaxError）'
