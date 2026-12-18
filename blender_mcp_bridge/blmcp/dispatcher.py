@@ -22,6 +22,10 @@ class MainThreadDispatcher:
     def __init__(self) -> None:
         self._queue: "queue.Queue[tuple[Callable[[], Any], Future]]" = queue.Queue()
         self._timer_interval = TICK_INTERVAL
+        # **必须留一份稳定引用**：`self._tick` 每次取都是新的 bound method 对象，
+        # `bpy.app.timers.is_registered(self._tick)` 永远返回 False（5.3.1 实测），
+        # 于是 ensure_timer 每次都当「没注册」再注册一份，tick 越堆越多。
+        self.tick_ref: Callable[[], float] = self._tick
 
     def submit(self, fn: Callable[[], Any]) -> Future:
         future: Future = Future()
@@ -51,13 +55,16 @@ class MainThreadDispatcher:
     def pending(self) -> int:
         return self._queue.qsize()
 
+    def is_registered(self) -> bool:
+        return bool(bpy.app.timers.is_registered(self.tick_ref))
+
     def ensure_timer(self) -> None:
-        if not bpy.app.timers.is_registered(self._tick):
-            bpy.app.timers.register(self._tick, first_interval=TICK_INTERVAL, persistent=True)
+        if not self.is_registered():
+            bpy.app.timers.register(self.tick_ref, first_interval=TICK_INTERVAL, persistent=True)
 
     def remove_timer(self) -> None:
-        if bpy.app.timers.is_registered(self._tick):
-            bpy.app.timers.unregister(self._tick)
+        if self.is_registered():
+            bpy.app.timers.unregister(self.tick_ref)
 
     def _tick(self) -> float:
         self.process()

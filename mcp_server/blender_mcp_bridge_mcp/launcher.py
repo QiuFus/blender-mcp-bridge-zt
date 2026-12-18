@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -172,6 +173,7 @@ import traceback
 
 MODULE = "{module}"
 PORT = {port}
+FILE = {file_literal}
 
 
 def log(message):
@@ -187,6 +189,16 @@ except Exception:
 ok = addon_utils.check(MODULE)
 log("addon_utils.check(%s) -> %r" % (MODULE, ok))
 
+if FILE:
+    # 先装载文件再开桥接：装载会清空 bpy.app.timers，顺序反了 pump 就白注册
+    try:
+        import bpy
+        bpy.ops.wm.open_mainfile(filepath=FILE)
+        log("open_mainfile 完成：%r，对象 %d 个" % (bpy.data.filepath, len(bpy.data.objects)))
+    except Exception:
+        log("open_mainfile 失败：")
+        traceback.print_exc()
+
 try:
     import bl_ext.user_default.blender_mcp_bridge as addon
     started, message = addon.start_server(PORT)
@@ -198,12 +210,14 @@ except Exception:
 """
 
 
-def write_autostart_script(port: int) -> Path:
+def write_autostart_script(port: int, file: str = "") -> Path:
     directory = Path(tempfile.gettempdir()) / "blmcp_autostart"
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"autostart_{port}.py"
+    suffix = "_open" if file else ""
+    path = directory / f"autostart_{port}{suffix}.py"
     path.write_text(
-        AUTOSTART_TEMPLATE.format(module=ADDON_MODULE, port=port), encoding="utf-8"
+        AUTOSTART_TEMPLATE.format(module=ADDON_MODULE, port=port, file_literal=repr(file or "")),
+        encoding="utf-8",
     )
     return path
 
@@ -235,6 +249,60 @@ def tail_log(path: str, lines: int = 8) -> str:
 
 
 # ---- 连接探测 -------------------------------------------------------------
+def _probe_open_state(host: str, port: int, expected: str, log_path: str = "") -> dict:
+    """冷启动带文件后，从桥接问一次「现在装的是哪个文件」，作为证据回给调用方。
+
+    只用标准库 socket：这里不该为了一个查询把 BridgeClient 的异步依赖拉进 launcher。
+    """
+    request = json.dumps({"id": 1, "op": "get_scene_state", "params": {}}, ensure_ascii=False)
+    answer: dict | None = None
+    error = ""
+    try:
+        with socket.create_connection((host, port), timeout=10) as sock:
+            sock.sendall(request.encode("utf-8") + b"\n")
+            sock.settimeout(10)
+            buffer = b""
+            deadline = time.monotonic() + 10
+            while answer is None and time.monotonic() < deadline:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        message = json.loads(line.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+                    if message.get("id") == 1:
+                        answer = message
+                        break
+    except OSError as exc:
+        error = f"{type(exc).__name__}: {exc}"
+
+    if answer is None:
+        return {
+            "ok": False,
+            "error": error or "桥接没回 get_scene_state",
+            "matches_request": False,
+            "log_tail": tail_log(log_path) if log_path else "",
+        }
+    result = answer.get("result") or {}
+    landed = result.get("filepath") or result.get("file") or ""
+    matches = os.path.normcase(os.path.abspath(landed)) == os.path.normcase(os.path.abspath(expected))
+    return {
+        "ok": bool(answer.get("ok") and matches),
+        "filepath": landed,
+        "object_count": int(result.get("object_count") or 0),
+        "dirty": bool(result.get("dirty")),
+        "addon_version": result.get("addon_version"),
+        "matches_request": bool(matches),
+        "log_tail": tail_log(log_path) if log_path and not matches else "",
+    }
+
+
 async def probe_bridge(host: str, port: int, hello_timeout: float = 3.0) -> dict | None:
     """端口上是不是已经在跑桥接：能连上并收到 hello 才算。
 
@@ -319,8 +387,14 @@ async def open_blender(
     version: str,
     timeout: float = DEFAULT_TIMEOUT,
     blender_arg: str | None = None,
+    file: str = "",
 ) -> dict[str, Any]:
-    """幂等：8765 已有桥接就复用；否则确保扩展已装、拉起 Blender、等 hello。"""
+    """幂等：8765 已有桥接就复用；否则确保扩展已装、拉起 Blender、等 hello。
+
+    `file` 只在**冷启动**时有意义：自启脚本会在开桥接之前先装载它（顺序重要 ——
+    open_mainfile 会清空 bpy.app.timers，先开桥接后装载，pump 就白注册了）。
+    已有实例在跑时这里直接返回 `reused=True`，由调用方转成 `open_blend`（不重启 Blender）。
+    """
     async with LAUNCH_LOCK:
         started = time.monotonic()
         existing = await probe_bridge(host, port)
@@ -351,7 +425,7 @@ async def open_blender(
             install_info = f"installed {version}（{'新打包' if built else '用现成 zip'}：{zip_path.name}；{detail}）"
             installed = installed_extension_versions()  # 装完再扫一次，报告里给的是装完的状态
 
-        script = write_autostart_script(port)
+        script = write_autostart_script(port, file)
         launched = await asyncio.to_thread(launch_blender, blender["path"], script, port)
         try:
             hello = await wait_for_hello(host, port, timeout, process_pid=launched["pid"])
@@ -362,6 +436,11 @@ async def open_blender(
                 f" pid={launched['pid']} script={script} 日志={launched['log']}"
                 f"{'｜日志尾部：' + tail if tail else ''}"
             ) from exc
+
+        opened: dict[str, Any] | None = None
+        if file:
+            # 自启脚本已经装载过；这里再从桥接问一次，把「装的是不是那个文件」当证据回给调用方
+            opened = await asyncio.to_thread(_probe_open_state, host, port, file, launched["log"])
 
         return {
             "reused": False,
@@ -377,6 +456,8 @@ async def open_blender(
             "autostart_script": str(script),
             "log": launched["log"],
             "installed_extension_versions": installed,
+            "requested_file": file or None,
+            "open_blend": opened,
             "auto_close": False,
             "note": "Blender 保持打开，本工具不会关闭它；用完请自己关",
         }

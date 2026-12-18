@@ -24,23 +24,27 @@ TINY_JPEG = base64.b64decode(
 )
 
 
+FAKE_VERSION = "0.7.0"
+
+
 def scene_state() -> dict:
     return {
-        "file": "//fake.blend",
-        "dirty": False,
+        "file": FILE_STATE["filepath"] or "//fake.blend",
+        "filepath": FILE_STATE["filepath"],
+        "dirty": bool(FILE_STATE["dirty"]),
         "frame": 1,
         "frame_range": [1, 250],
         "fps": 24,
         "engine": "BLENDER_EEVEE",
         "camera": "Camera",
-        "object_count": len(OBJECTS),
+        "object_count": int(FILE_STATE["object_count"]),
         "selected": ["Cube"],
         "active": "Cube",
         "mode": "OBJECT",
         "unit_scale": 1.0,
         "collections": [{"name": "Collection", "objects": 2}],
         "pause": pause_state(),
-        "addon_version": "0.6.1",
+        "addon_version": FAKE_VERSION,
         "blender_version": "5.3.1",
     }
 
@@ -346,10 +350,72 @@ def output_result(params: dict, suffix: str, op: str) -> dict:
     }}
 
 
+# 假桥接眼里的「当前文件」：open_blend 会把这三个字段换掉，真插件也一样
+FILE_STATE = {"filepath": "", "dirty": False, "object_count": len(OBJECTS)}
+# open_blend 成功后「装载进来」的对象数，与默认场景（len(OBJECTS)）不同，好让测试看出换了内容
+LOADED_OBJECT_COUNT = 9
+
+
+def open_result(params: dict) -> dict:
+    """模拟 open_blend：白名单 + 存在性 + dirty 闸，规则跟真插件 paths.validate_load_path 一致。"""
+    if paused():
+        return rejected("open_blend")
+    roots = params.get("roots") or []
+    if not roots:
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "没有配置白名单"}}
+    path = str(params.get("path") or "")
+    if not os.path.isabs(path):
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                       "message": f"path 必须是绝对路径（{path}）"}}
+    if ".." in path.replace("\\", "/").split("/"):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": f"path 里不允许出现 ..（{path}）"}}
+    if not path.lower().endswith(".blend"):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": f"path 必须以 .blend 结尾（{path}）"}}
+    if not os.path.isfile(path):
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": f"文件不存在：{path}"}}
+    lowered = os.path.normcase(os.path.abspath(path))
+    if not any(lowered.startswith(os.path.normcase(os.path.abspath(r))) for r in roots):
+        return {"ok": False, "error": {"code": "PATH_NOT_ALLOWED",
+                                       "message": f"{path} 不在白名单里：{roots}"}}
+    if FILE_STATE["dirty"] and not params.get("force"):
+        return {"ok": False, "error": {
+            "code": "DIRTY_FILE",
+            "message": "当前场景有未保存的修改；确认要丢掉就传 force=True",
+            "applied": False,
+            "is_dirty": True,
+            "filepath": FILE_STATE["filepath"],
+            "object_count": FILE_STATE["object_count"],
+            "hint_force": True,
+        }}
+    previous = dict(FILE_STATE)
+    FILE_STATE.update({"filepath": path, "dirty": False, "object_count": LOADED_OBJECT_COUNT})
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "open_blend", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "path": path, "bytes": 4096, "size": "4.0 KB",
+        "applied": True, "rolled_back": False, "atomic": False,
+        "force": bool(params.get("force")),
+        "previous_file": previous["filepath"],
+        "previous_dirty": previous["dirty"],
+        "previous_object_count": previous["object_count"],
+        "filepath": path, "filepath_matches": True,
+        "object_count": LOADED_OBJECT_COUNT,
+        "objects": [f"Loaded_{i}" for i in range(LOADED_OBJECT_COUNT)],
+        "objects_truncated": False,
+        "dirty": False,
+        "addon_version": FAKE_VERSION,
+        "blender_version": "5.3.1",
+        "pump": {"timer_registered": True, "timer_interval": 0.02, "server_running": True},
+        "self_check": {"ok": True, "filepath_matches": True,
+                       "objects_readable": LOADED_OBJECT_COUNT, "scenes_readable": 1,
+                       "timer_registered": True, "addon_version": FAKE_VERSION},
+    }}
+
+
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         writer.write(
-            json.dumps({"event": "hello", "addon": "blender_mcp_bridge", "version": "0.6.1",
+            json.dumps({"event": "hello", "addon": "blender_mcp_bridge", "version": FAKE_VERSION,
                         "protocol": 1}).encode("utf-8") + b"\n"
         )
         await writer.drain()
@@ -393,6 +459,15 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 payload = {"id": request_id, **output_result(params, ".blend", "save_blend")}
             elif op == "export_glb":
                 payload = {"id": request_id, **output_result(params, ".glb", "export_glb")}
+            elif op == "open_blend":
+                payload = {"id": request_id, **open_result(params)}
+            elif op == "_test_set_file":
+                # 测试专用：直接摆当前文件状态（filepath / dirty / object_count）
+                FILE_STATE["filepath"] = str(params.get("filepath") or "")
+                FILE_STATE["dirty"] = bool(params.get("dirty"))
+                if params.get("object_count") is not None:
+                    FILE_STATE["object_count"] = int(params["object_count"])
+                payload = {"id": request_id, "ok": True, "result": dict(FILE_STATE)}
             elif op == "get_scene_state":
                 payload = {"id": request_id, "ok": True, "result": scene_state()}
             elif op == "get_pause_state":

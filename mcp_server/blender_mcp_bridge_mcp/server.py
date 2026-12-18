@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -50,7 +51,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.6.1")
+mcp = MCPServer("blender-mcp-bridge", version="0.7.0")
 
 HUMAN_HINT = "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
 HUMAN_MUST_CALL = "get_human_instructions"
@@ -286,6 +287,21 @@ async def bridge_status() -> str:
         # 报出去的 gate.phase 就是本进程的初始 IDLE，而 Blender 端其实已是 PAUSED。
         GATE.observe(addon_payload)
 
+    # 「在改哪个文件」必须看得见：只报连接正常、不报 filepath，用户不知道 agent 动的是哪个场景
+    current_file: dict | None = None
+    try:
+        scene_state = await _call("get_scene_state", timeout=8)
+    except ToolError as exc:
+        current_file = {"error": str(exc)}
+    else:
+        current_file = {
+            "filepath": scene_state.get("filepath") or scene_state.get("file"),
+            "dirty": bool(scene_state.get("dirty")),
+            "object_count": int(scene_state.get("object_count") or 0),
+            "camera": scene_state.get("camera"),
+            "blender_version": scene_state.get("blender_version"),
+        }
+
     payload = {
         "address": BRIDGE.address,
         "connected": BRIDGE.connected,
@@ -302,6 +318,7 @@ async def bridge_status() -> str:
         },
         "allow_execute_code": CONFIG.allow_execute_code,
         "save_roots": list(CONFIG.allow_save_roots),
+        "current_file": current_file,
         "host_page": f"http://127.0.0.1:{HOST_WEB.port}/" if HOST_WEB.running else None,
         # 端口被另一个实例占着时，这里必须说清 —— 只在 stderr 打一行，模型和用户都看不见
         "host_page_error": HOST_WEB.start_error,
@@ -538,7 +555,7 @@ async def set_modifier_param(name: str, modifier: str, params: dict) -> str:
 
 
 @mcp.tool()
-async def open_blender(timeout: float = 90.0) -> str:
+async def open_blender(timeout: float = 90.0, file: str = "") -> str:
     """确保本机有 Blender 在跑、桥接已开：没有就拉起来，已经有了就复用。
 
     做的事：探测 blender.exe（BLENDER_EXE → 仓库上层 Tools\\Blender-* → Program Files，
@@ -546,15 +563,100 @@ async def open_blender(timeout: float = 90.0) -> str:
     （启用 bl_ext.user_default.blender_mcp_bridge 并 start_server(8765)）→ 轮询直到收到 hello，
     返回 addon_version 与耗时。8765 上已有桥接时直接复用，不重复开 Blender。
 
+    `file` 非空时：冷启动会在打开桥接之前先把该 .blend 装载好（起来就是那个场景），
+    返回里带 filepath / object_count 让你核对；**若已有实例在跑，则不重启 Blender**，
+    改为对当前实例执行 open_blend（写操作：暂停或未读指令时会被拒）。
+    `file` 同样受 `--allow-save-root` 白名单约束，必须是绝对路径、`.blend`、文件已存在。
+
     **本工具不会关闭 Blender**：进程启动后即交还给用户。起不来（超时 / 进程退出 / 端口被占）
     会报明确错误并附日志尾部，不会静默失败。
     """
+    file = (file or "").strip()
+    if file:
+        _require_save_root("open_blender(file=…)")
+        _check_blend_request_path("open_blender", file)
+        try:
+            result = await launch_blender(
+                CONFIG.host,
+                CONFIG.bridge_port,
+                __version__,
+                timeout=float(timeout or 90.0),
+                file=file,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"OPEN_BLENDER_FAILED: {exc}") from exc
+        if result.get("reused"):
+            # 已有实例：不重启 Blender，改走 open_blend（写操作，暂停 / 未读指令照样拦）
+            opened = await _open_blend_impl(file, force=False)
+            payload = json.loads(_dumps({**result, "open_blend": opened}))
+            payload["note"] = (
+                "已有桥接在跑，没有重启 Blender；已对当前实例执行 open_blend"
+                "（force=False，dirty 会被拒，那就直接调 open_blend 带 force=True）"
+            )
+            return _dumps(payload)
+        return _dumps(result)
+
     try:
         result = await launch_blender(
             CONFIG.host, CONFIG.bridge_port, __version__, timeout=float(timeout or 90.0)
         )
     except Exception as exc:  # noqa: BLE001 - 统一转成可读的工具错误
         raise ToolError(f"OPEN_BLENDER_FAILED: {exc}") from exc
+    return _dumps(result)
+
+
+def _require_save_root(tool: str) -> None:
+    if not CONFIG.allow_save_roots:
+        raise ToolError(
+            f"NO_SAVE_ROOT: 没有配置白名单，{tool} 不可用（装载与写出受同一套白名单约束）。"
+            "在连接器参数（或直接启动命令）里加 --allow-save-root <绝对目录>，可多次。"
+        )
+
+
+def _check_blend_request_path(tool: str, path: str) -> None:
+    """server 侧先做一遍便宜的检查，错就早点错，别拉 Blender 起来才发现。"""
+    if not os.path.isabs(path):
+        raise ToolError(f"BAD_REQUEST: path 必须是绝对路径（收到 {path!r}）")
+    if ".." in path.replace("\\", "/").split("/"):
+        raise ToolError(f"BAD_REQUEST: path 里不允许出现 .. 段（收到 {path!r}）")
+    if not path.lower().endswith(".blend"):
+        raise ToolError(f"BAD_REQUEST: path 必须以 .blend 结尾（收到 {path!r}）")
+    if not os.path.isfile(path):
+        raise ToolError(f"NOT_FOUND: 文件不存在：{path}")
+
+
+async def _open_blend_impl(path: str, force: bool = False) -> dict:
+    """open_blend 的共同实现：open_blender(file=) 复用时也走这里。"""
+    await _enter("open_blend", write=True)
+    result = await _call_detailed(
+        "open_blend",
+        {"path": path, "roots": list(CONFIG.allow_save_roots), "force": bool(force)},
+    )
+    GATE.clear_sync_requirement()
+    return result
+
+
+@mcp.tool()
+async def open_blend(path: str, force: bool = False) -> str:
+    """把已有 .blend 装载到**当前**正在跑的 Blender 里（不是新开一个窗口）。
+
+    用途：接着上次的活儿干。先 open_blend，再 list_objects / get_viewport_snapshot 看它到底装了
+    什么；**不要**只凭「已打开」就往下写。
+
+    - 路径：绝对路径、`.blend`、文件必须存在，且必须落在 `--allow-save-root` 白名单内
+      （读与写受同一套白名单约束）。`..`、白名单外、非 `.blend`、文件不存在一律拒。
+    - 坏文件不预检：交给 Blender 自己判，失败时把 Blender 的原始错误原样回给你。
+    - 当前场景有未保存的修改时（`is_dirty`）默认拒绝，返回里有 `is_dirty` / 当前 `filepath` /
+      `object_count`；确认要丢掉再传 `force=True`。GUI 下 Blender 会弹「保存修改？」的窗，
+      agent 看不到也点不了，所以这道闸必须由你显式跨过。
+    - 打开后 bpy.data 整个换掉、addon 的 bpy.app.timers 被清空；工具会重注册 pump 并返回证据
+      （`filepath` / `object_count` / `objects` / `addon_version` / `pump.timer_registered` /
+      `self_check`）。`self_check.ok` 为 false 时说明这次装载后桥接可能哑了，别继续。
+    - 写操作：暂停期间报 AI_PAUSED；有待读补充指令时报 HUMAN_INTERRUPT。
+    """
+    _require_save_root("open_blend")
+    _check_blend_request_path("open_blend", path)
+    result = await _open_blend_impl(path, force=force)
     return _dumps(result)
 
 

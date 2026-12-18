@@ -492,6 +492,178 @@ def stage_five() -> None:
         writer.close()
 
 
+def stage_six() -> None:
+    """阶段 6：装载已有 .blend —— 真 Blender 里开一个文件，验内容 / pump 重注册 / 开完还能干活。
+
+    最容易假绿的是 pump：`open_mainfile` 把 `bpy.app.timers` 清空后，socket 还活着但没人取活。
+    所以这里既看「打开后的返回证据」，也直接查 `bpy.app.timers.is_registered`，
+    并且**用同一条连接**继续发请求 —— 连接活着 + 有应答才算数。
+    """
+    import tempfile
+
+    from blender_mcp_bridge.blmcp import runtime  # 只为查 timer 注册状态
+
+    root = Path(tempfile.mkdtemp(prefix="blmcp_p6_"))
+    roots = [str(root)]
+    writer = Conn()
+    try:
+        writer.call_pumped("hello", {})
+
+        # ---- 先造一个自有文件（不依赖用户机器上有什么）
+        created = writer.call_pumped("create_primitive",
+                                     {"type": "cube", "name": "OpenMarker", "location": [1.0, 2.0, 0.0]})
+        record("stage6_marker_created", created.get("ok") is True,
+               json.dumps(created.get("error"), ensure_ascii=False)[:120])
+        before_file = root / "before_open.blend"
+        saved = writer.call_pumped("save_blend", {"path": str(before_file), "roots": roots})
+        record("stage6_saved_source", saved.get("ok") is True and before_file.exists(),
+               f"bytes={os.path.getsize(before_file) if before_file.exists() else 0}")
+        source_objects = len(bpy.data.objects)
+
+        # ---- dirty 闸：再造一个对象让场景变脏，不带 force 必须拒
+        writer.call_pumped("create_primitive", {"type": "cube", "name": "DirtyProbe"})
+        dirty_now = bool(bpy.data.is_dirty)
+        refused = writer.call_pumped("open_blend", {"path": str(before_file), "roots": roots})
+        refused_error = refused.get("error") or {}
+        record("stage6_dirty_refused",
+               refused.get("ok") is False and refused_error.get("code") == "DIRTY_FILE"
+               and refused_error.get("is_dirty") is True
+               and int(refused_error.get("object_count") or 0) == len(bpy.data.objects)
+               and dirty_now,
+               json.dumps(refused_error, ensure_ascii=False)[:160])
+
+        # ---- force=True：真的换掉整个 bpy.data
+        opened = writer.call_pumped("open_blend",
+                                    {"path": str(before_file), "roots": roots, "force": True})
+        opened_result = opened.get("result") or {}
+        names = {obj.name for obj in bpy.data.objects}
+        record("stage6_open_force_ok",
+               opened.get("ok") is True and opened_result.get("applied") is True
+               and opened_result.get("filepath_matches") is True
+               and opened_result.get("previous_dirty") is True,
+               f"filepath={opened_result.get('filepath')} objects={opened_result.get('object_count')}")
+        record("stage6_content_swapped",
+               "OpenMarker" in names and "DirtyProbe" not in names,
+               f"objects={sorted(names)[:8]} 期望只剩 OpenMarker（存盘时是 {source_objects} 个对象）")
+        record("stage6_object_count_matches_return",
+               opened_result.get("object_count") == len(bpy.data.objects),
+               f"return={opened_result.get('object_count')} actual={len(bpy.data.objects)}")
+
+        # ---- pump 重注册：这条是「桥接仍活着」的根。没重注册，后面所有调用都会哑
+        tick = runtime.dispatcher().tick_ref
+        registered = bool(bpy.app.timers.is_registered(tick))
+        record("stage6_pump_reregistered",
+               registered and (opened_result.get("pump") or {}).get("timer_registered") is True
+               and (opened_result.get("self_check") or {}).get("ok") is True,
+               f"is_registered={registered} pump={opened_result.get('pump')} "
+               f"self_check={(opened_result.get('self_check') or {}).get('ok')}")
+
+        # ---- 打开后桥接仍应答（同一条连接、同一批请求）
+        state = writer.call_pumped("get_scene_state", {})
+        state_result = state.get("result") or {}
+        record("stage6_bridge_alive_after_open",
+               state.get("ok") is True
+               and os.path.normcase(os.path.abspath(state_result.get("filepath") or ""))
+               == os.path.normcase(os.path.abspath(str(before_file))),
+               f"filepath={state_result.get('filepath')}")
+
+        # ---- 打开后还能读、能写、能另存
+        listing = writer.call_pumped("list_objects", {"limit": 500})
+        listing_result = listing.get("result") or {}
+        listed = [item.get("name") for item in (listing_result.get("objects") or [])]
+        record("stage6_list_after_open",
+               listing.get("ok") is True and "OpenMarker" in listed
+               and len(listed) == len(bpy.data.objects),
+               f"listed={len(listed)} actual={len(bpy.data.objects)}")
+
+        after_create = writer.call_pumped("create_primitive",
+                                          {"type": "cube", "name": "AfterOpen", "location": [0.0, 0.0, 1.5]})
+        record("stage6_write_after_open", after_create.get("ok") is True
+               and bpy.data.objects.get("AfterOpen") is not None,
+               json.dumps(after_create.get("error"), ensure_ascii=False)[:120])
+        after_mod = writer.call_pumped("add_modifier",
+                                       {"name": "AfterOpen", "type": "subsurf", "params": {"levels": 2}})
+        record("stage6_modifier_after_open", after_mod.get("ok") is True,
+               json.dumps(after_mod.get("error"), ensure_ascii=False)[:120])
+
+        re_saved = writer.call_pumped("save_blend",
+                                      {"path": str(before_file), "roots": roots})
+        record("stage6_save_overwrite_after_open",
+               re_saved.get("ok") is True and before_file.exists(),
+               f"bytes={os.path.getsize(before_file) if before_file.exists() else 0}")
+        anew = writer.call_pumped("save_blend",
+                                  {"path": str(root / "after_open.blend"), "roots": roots})
+        record("stage6_save_as_after_open",
+               anew.get("ok") is True and (root / "after_open.blend").exists(),
+               f"bytes={os.path.getsize(root / 'after_open.blend') if (root / 'after_open.blend').exists() else 0}")
+
+        # ---- 负向：白名单外 / .. / 错后缀 / 不存在 / 坏文件
+        outside = Path(tempfile.mkdtemp(prefix="blmcp_p6_out_"))
+        # 白名单外那一条要真有个文件，否则会先被 NOT_FOUND 挡住，验不到 PATH_NOT_ALLOWED
+        (outside / "x.blend").write_bytes(b"BLENDER-placeholder\n")
+        escape = writer.call_pumped("open_blend", {"path": str(outside / "x.blend"), "roots": roots})
+        record("stage6_reject_outside",
+               escape.get("ok") is False and (escape.get("error") or {}).get("code") == "PATH_NOT_ALLOWED",
+               json.dumps(escape.get("error"), ensure_ascii=False)[:120])
+        dotdot = writer.call_pumped("open_blend",
+                                    {"path": str(root / ".." / "x.blend"), "roots": roots})
+        record("stage6_reject_dotdot",
+               dotdot.get("ok") is False and (dotdot.get("error") or {}).get("code") == "BAD_REQUEST",
+               json.dumps(dotdot.get("error"), ensure_ascii=False)[:120])
+        wrong = writer.call_pumped("open_blend", {"path": str(root / "x.txt"), "roots": roots})
+        record("stage6_reject_suffix",
+               wrong.get("ok") is False and (wrong.get("error") or {}).get("code") == "BAD_REQUEST",
+               json.dumps(wrong.get("error"), ensure_ascii=False)[:120])
+        missing = writer.call_pumped("open_blend", {"path": str(root / "nope.blend"), "roots": roots})
+        record("stage6_reject_missing",
+               missing.get("ok") is False and (missing.get("error") or {}).get("code") == "NOT_FOUND",
+               json.dumps(missing.get("error"), ensure_ascii=False)[:120])
+
+        # 坏文件：随便一个非 blend 内容，扩展名对、文件存在 —— 只能由 Blender 自己判
+        broken = root / "broken.blend"
+        broken.write_bytes(b"not a blend at all\n" * 10)
+        bad = writer.call_pumped("open_blend", {"path": str(broken), "roots": roots, "force": True})
+        bad_error = bad.get("error") or {}
+        record("stage6_reject_broken_file",
+               bad.get("ok") is False and bad_error.get("code") == "OPEN_FAILED"
+               and "RuntimeError" in json.dumps(bad_error, ensure_ascii=False),
+               json.dumps(bad_error, ensure_ascii=False)[:200])
+        record("stage6_alive_after_bad_file", writer.call_pumped("get_scene_state", {}).get("ok") is True,
+               "坏文件之后桥接哑了")
+
+        # ---- 真样例文件（机器上有就给，没有就跳过 —— 公开仓里不许写死本机路径）
+        sample = os.environ.get("BLMCP_SAMPLE_BLEND") or ""
+        if sample and os.path.isfile(sample):
+            if os.path.normcase(os.path.dirname(sample)) not in {os.path.normcase(r) for r in roots}:
+                roots_with_sample = roots + [os.path.dirname(sample)]
+            else:
+                roots_with_sample = roots
+            sample_open = writer.call_pumped(
+                "open_blend", {"path": sample, "roots": roots_with_sample, "force": True}
+            )
+            sample_result = sample_open.get("result") or {}
+            record("stage6_sample_open",
+                   sample_open.get("ok") is True and sample_result.get("filepath_matches") is True
+                   and int(sample_result.get("object_count") or 0) > 0,
+                   f"file={os.path.basename(sample)} objects={sample_result.get('object_count')} "
+                   f"pump={(sample_result.get('pump') or {}).get('timer_registered')}")
+            sample_listing = writer.call_pumped("list_objects", {"limit": 500})
+            listed_names = [item.get("name") for item in ((sample_listing.get("result") or {}).get("objects") or [])]
+            record("stage6_sample_content_matches",
+                   sample_listing.get("ok") is True
+                   and listed_names == [obj.name for obj in bpy.data.objects],
+                   f"listed={len(listed_names)} actual={len(bpy.data.objects)}")
+            record("stage6_sample_pump_alive",
+                   bool(bpy.app.timers.is_registered(runtime.dispatcher().tick_ref)),
+                   "打开样例后 timers 没注册上")
+        else:
+            record("stage6_sample_open", True, "SKIP：没有 BLMCP_SAMPLE_BLEND（公开仓不写死本机路径）")
+    except Exception:  # noqa: BLE001
+        record("stage_six", False, traceback.format_exc(limit=4))
+    finally:
+        writer.close()
+
+
 def main() -> int:
     addon.register()
     record("register", True, f"v{addon.ADDON_VERSION}")
@@ -516,6 +688,7 @@ def main() -> int:
     stage_two()
     stage_four()
     stage_five()
+    stage_six()
 
     status = addon.server_status()
     record("server_running", status["running"], json.dumps(status, ensure_ascii=False)[:160])
@@ -541,3 +714,4 @@ if __name__ == "__main__":
     finally:
         addon.unregister()
     sys.exit(exit_code)
+

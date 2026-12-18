@@ -16,7 +16,7 @@ import bpy
 
 from . import capture, fingerprint, paths, protocol, state
 
-ADDON_VERSION = "0.6.1"
+ADDON_VERSION = "0.7.0"
 
 
 def _scene():
@@ -48,6 +48,7 @@ def op_get_scene_state(params: dict) -> dict:
     active = view_layer.objects.active if view_layer else None
     return {
         "file": bpy.data.filepath,
+        "filepath": bpy.data.filepath,
         "dirty": bool(bpy.data.is_dirty),
         "frame": int(scene.frame_current),
         "frame_range": [int(scene.frame_start), int(scene.frame_end)],
@@ -55,7 +56,7 @@ def op_get_scene_state(params: dict) -> dict:
         "engine": scene.render.engine,
         "camera": scene.camera.name if scene.camera else None,
         "object_count": len(bpy.data.objects),
-        "selected": [obj.name for obj in bpy.context.selected_objects],
+        "selected": [obj.name for obj in view_layer.objects.selected] if view_layer else [],
         "active": active.name if active else None,
         "mode": bpy.context.mode,
         "unit_scale": float(scene.unit_settings.scale_length),
@@ -858,6 +859,108 @@ def _validated_output(params: dict, suffix: str, op_name: str) -> str:
         raise protocol.BridgeError(exc.code, f"{op_name}: {exc.message}", **exc.extra) from exc
 
 
+def _current_file_facts() -> dict:
+    scene = bpy.context.scene
+    return {
+        "filepath": bpy.data.filepath,
+        "dirty": bool(bpy.data.is_dirty),
+        "object_count": len(bpy.data.objects),
+        "scene": scene.name if scene is not None else None,
+    }
+
+
+def op_open_blend(params: dict) -> dict:
+    """把已有 .blend 装载到**当前**这个 Blender 实例里。
+
+    几个刻意这么定的地方（改之前先读一遍）：
+
+    1. 路径受**写出同一套白名单**约束（`--allow-save-root`）。能读全盘 = 把用户的机器摊开
+       给模型看，装载不能当后门。
+    2. **不预检文件头 magic**。`.blend` 的头部版本号编码规则不稳定，自己猜容易把好文件判坏、
+       把坏文件判好。交给 `bpy.ops.wm.open_mainfile` 判，捕获异常把原始错误回显出去。
+    3. `is_dirty` 且 `force=False` 直接拒。GUI 下 Blender 会弹「保存修改？」，agent 拿不到
+       弹窗，只能靠这道闸；返回里带上 `is_dirty` / 当前 filepath / 对象数，让它自己决定。
+    4. 打开后 `bpy.data` 整体换掉、`bpy.app.timers` 被清空 —— socket 还活着但没人取活。
+       必须重注册 pump，并把 `timer_registered` 等事实回给调用方，不许只说「已打开」。
+    """
+    try:
+        target = paths.validate_load_path(params.get("path"), params.get("roots"), ".blend")
+    except paths.PathRejected as exc:
+        raise protocol.BridgeError(exc.code, f"open_blend: {exc.message}", **exc.extra) from exc
+
+    force = bool(params.get("force"))
+    before = _current_file_facts()
+    if before["dirty"] and not force:
+        raise protocol.BridgeError(
+            "DIRTY_FILE",
+            f"当前场景有未保存的修改（filepath={before['filepath'] or '（未保存到文件）'}，"
+            f"{before['object_count']} 个对象）。打开新文件会丢掉这些修改；"
+            "确认要丢掉就再调一次 open_blend 并传 force=True",
+            applied=False,
+            is_dirty=True,
+            filepath=before["filepath"],
+            object_count=before["object_count"],
+            hint_force=True,
+        )
+
+    try:
+        bpy.ops.wm.open_mainfile(filepath=target)
+    except BaseException as exc:  # noqa: BLE001 - 坏文件就坏在这里，原始错误要原样给出去
+        raise protocol.BridgeError(
+            "OPEN_FAILED",
+            f"open_blend 失败（Blender 自己拒绝了 {target}）：{type(exc).__name__}: {exc}",
+            applied=False,
+            path=target,
+            previous_file=before["filepath"],
+            # 失败时 bpy.data 可能已经被换了一半，把现场一起给出去便于判断
+            filepath=bpy.data.filepath,
+            object_count=len(bpy.data.objects),
+        ) from exc
+
+    # 走到这里 bpy.data 已是新文件的；timers 被清空，pump 必须重注册
+    from . import runtime  # 局部 import：runtime → bridge_server → ops 会成环
+
+    pump = runtime.ensure_pump()
+    landed = bpy.data.filepath
+    same = os.path.normcase(os.path.abspath(landed or "")) == os.path.normcase(
+        os.path.abspath(target)
+    )
+    objects = [obj.name for obj in bpy.data.objects]
+    scene = bpy.context.scene
+    facts = _file_facts(target)
+    readback = {
+        "filepath_matches": bool(same),
+        "objects_readable": len(objects),
+        "scenes_readable": len(bpy.data.scenes),
+        "timer_registered": bool(pump.get("timer_registered")),
+        "addon_version": ADDON_VERSION,
+    }
+    ok = bool(same and readback["scenes_readable"] > 0 and readback["timer_registered"])
+    facts.update(
+        {
+            "applied": True,
+            "rolled_back": False,
+            "atomic": False,  # 换掉整个 bpy.data，没法回滚到上一个场景
+            "force": force,
+            "previous_file": before["filepath"],
+            "previous_dirty": before["dirty"],
+            "previous_object_count": before["object_count"],
+            "filepath": landed,
+            "filepath_matches": bool(same),
+            "scene": scene.name if scene is not None else None,
+            "object_count": len(objects),
+            "objects": objects[:40],
+            "objects_truncated": len(objects) > 40,
+            "dirty": bool(bpy.data.is_dirty),
+            "addon_version": ADDON_VERSION,
+            "blender_version": bpy.app.version_string,
+            "pump": pump,
+            "self_check": {"ok": ok, **readback},
+        }
+    )
+    return facts
+
+
 def op_save_blend(params: dict) -> dict:
     """把当前场景另存为 .blend。
 
@@ -966,4 +1069,5 @@ OPS: dict[str, Callable[[dict], Any]] = {
     protocol.OP_SET_MODIFIER_PARAM: op_set_modifier_param,
     protocol.OP_SAVE_BLEND: op_save_blend,
     protocol.OP_EXPORT_GLB: op_export_glb,
+    protocol.OP_OPEN_BLEND: op_open_blend,
 }

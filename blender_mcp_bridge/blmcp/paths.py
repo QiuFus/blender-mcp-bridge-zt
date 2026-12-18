@@ -19,6 +19,7 @@ import os
 # 错误码跟协议层其它错误码保持一致的风格
 PATH_NOT_ALLOWED = "PATH_NOT_ALLOWED"
 BAD_REQUEST = "BAD_REQUEST"
+NOT_FOUND = "NOT_FOUND"
 
 
 class PathRejected(ValueError):
@@ -98,5 +99,54 @@ def validate_output_path(path: str, roots, suffix: str) -> str:
     raise PathRejected(
         PATH_NOT_ALLOWED,
         f"{candidate} 不在保存白名单里；当前允许的根目录：{real_roots}",
+        allowed_roots=real_roots,
+    )
+
+
+def validate_load_path(path: str, roots, suffix: str = ".blend") -> str:
+    """校验「要装载的文件」路径，规则与写出**同一套白名单**。
+
+    读文件为什么不放宽：能读全盘就等于把用户的机器摊开给模型看。装载也只能落在
+    用户显式声明过的根目录里（`--allow-save-root`），否则 `open_blend` 等于开放的任意读。
+
+    比写出多一条、少两条：
+    - 多：文件必须存在（写出是「文件还不存在」，装载反过来）；
+    - 少：不要求父目录可写、不建目录。
+
+    顺序与 `validate_output_path` 一致，报错文案也保持稳定（自检会断言）。
+    """
+    if not isinstance(path, str) or not path.strip():
+        raise PathRejected(BAD_REQUEST, "path 必须是非空字符串")
+    path = path.strip().strip('"').strip("'")
+    if not os.path.isabs(path):
+        raise PathRejected(
+            BAD_REQUEST,
+            f"path 必须是绝对路径（收到 {path!r}）；相对路径取决于 Blender 的工作目录，不允许",
+        )
+    if _has_parent_segment(path):
+        raise PathRejected(
+            BAD_REQUEST, f"path 里不允许出现 .. 段（收到 {path!r}），请直接写最终绝对路径"
+        )
+    wanted = suffix.lower()
+    if not path.lower().endswith(wanted):
+        raise PathRejected(BAD_REQUEST, f"path 必须以 {suffix} 结尾（收到 {path!r}）")
+    if not os.path.isfile(path):
+        raise PathRejected(
+            NOT_FOUND, f"文件不存在：{path}（装载只能打开已经存在的 {suffix} 文件）"
+        )
+
+    real_roots = normalize_roots(roots)
+    candidate = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    candidate_norm = os.path.normcase(candidate)
+    for root in real_roots:
+        root_norm = os.path.normcase(root)
+        try:
+            if os.path.commonpath([candidate_norm, root_norm]) == root_norm:
+                return candidate
+        except ValueError:
+            continue
+    raise PathRejected(
+        PATH_NOT_ALLOWED,
+        f"{candidate} 不在白名单里；装载与写出受同一套 --allow-save-root 约束，当前允许的根目录：{real_roots}",
         allowed_roots=real_roots,
     )

@@ -242,3 +242,40 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
   未读里（`check.ps1` 已全局设置）。
 - `HostWeb.inbox` 会被 HTTP 线程（`/say`）与 asyncio 线程（工具调用）同时碰，
   `ThreadingHTTPServer` 是多线程的；`Inbox` 内部有线程锁 + 文件锁两层，`peek_inbox` 只读不取走。
+
+## 装载已有 .blend（阶段 6 踩的）
+
+- **`bpy.app.timers.is_registered(self._tick)` 恒为 False**：bound method 每次取出来都是新对象，
+  Blender 按对象身份比，于是 `ensure_timer()` 每次都当「没注册」再注册一份，tick 越堆越多；
+  `remove_timer()` 也永远摘不掉。修法是在 `__init__` 里留一份稳定引用 `tick_ref`，注册 / 注销 /
+  查询全用它（探针实测：新取的 bound method → False，存引用 → True）。
+- **探测 open 前后的注册态要用 `dispatcher().tick_ref`**。`runtime.ensure_pump()` 与冒烟断言
+  都改成它；否则「打开后重注册」会永远显示 False，把真问题盖成假绿。
+- **`-b` 下 `open_mainfile` 并不会注销已注册的 timer**（5.3.1 实测稳定引用前后都是 True），
+  GUI 下才可能被清。所以别写「打开后 timers 一定被清空」这种断言，只断言「打开后它注册着、
+  并且真的在跑」—— 后者靠 `tests/gui_open_blend.py`：交回 Blender 自己的事件循环，让 timer
+  驱动一次 dispatcher 任务，手动 pump 验不出来（手动 pump 会掩盖 timer 死掉）。
+- **`bpy.context.selected_objects` 在无 3D 视口上下文里不存在**：GUI 用例抓出来
+  `AttributeError: 'Context' object has no attribute 'selected_objects'`。改用
+  `bpy.context.view_layer.objects.selected`（与上下文无关）。
+- **`validate_load_path` 的顺序会把「白名单外」伪装成「文件不存在」**：先查 `isfile` 再查白名单，
+  测试里随便造个不存在的 outside 路径就会拿到 `NOT_FOUND`。做负向用例时**先在那个目录里放一个
+  真的 `.blend` 占位文件**，才验得到 `PATH_NOT_ALLOWED`。顺序本身不动：先报「不存在」不泄露白名单。
+- **不预检文件头 magic**：坏文件交给 `wm.open_mainfile`，捕获后原样回显
+  （`OPEN_FAILED: RuntimeError: …`）。手写的 magic 判断只会比 Blender 更容易猜错，
+  而且 `.blend` 允许压缩/不同版本，magic 不是唯一判据。
+- **dirty 闸不是可选项**：GUI 打开文件会弹「保存修改？」模态框，Agent 既看不见也点不了，
+  只能靠 `bpy.data.is_dirty` + `force=True` 显式确认。返回里必须带
+  `is_dirty` / `filepath` / `object_count`，否则模型无从判断要不要覆盖。
+- **打开后要重注册 pump**：`open_mainfile` 换掉整个 `bpy.data`，socket 还活着但可能没人取活，
+  表现是「connected=true，调什么都超时」。`op_open_blend` 里 `from . import runtime`
+  局部导入调 `ensure_pump()`，并把 `pump` / `self_check` 塞进返回 —— 证据优先。
+- **读也走同一套白名单**：`open_blend` 能打开任意路径 = 能读全盘（打开后导出即可）。
+  server 侧 `_require_save_root` + `_check_blend_request_path` 与写盘共用 `--allow-save-root`，
+  没有第二套配置。
+- **`open_blender(file=…)` 的顺序**：自启脚本里是「启用扩展 → `open_mainfile` → `start_server`」。
+  顺序反了会先起桥接再换文件，`-b` 冷启动那条用例就抓不到「起来就是那个场景」。
+  已有实例在跑时**不重启**，转成 `open_blend(force=False)`：dirty 就拒，让模型显式 `force=True`。
+- **`_probe_open_state` 是同步 socket 探针**，独立于 `BridgeClient`（那时 asyncio 循环还没起来），
+  它返回 `matches_request`（不是 `filepath_matches`），别把插件 op 与启动器探针的键名混用。
+- 端口：open_blend 自检 8820/8821，冷启动 8816/8817，GUI 8815（都不撞用户的 8765/8766）。

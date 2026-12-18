@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import bpy
+
 from . import state
 from .bridge_server import BridgeServer
 from .dispatcher import MainThreadDispatcher
@@ -46,6 +48,22 @@ def stop() -> str:
 def pump() -> int:
     """主线程手动推进一次队列（测试或没有事件循环时用）。"""
     return dispatcher().process()
+
+
+def ensure_pump() -> dict:
+    """确保 bpy.app.timers 上的 tick 还在，返回可核验的事实。
+
+    装载 .blend 会把 `bpy.data` 整个换掉、`bpy.app.timers` 随之清空 —— 结果是 socket 还活着
+    但主线程没人取活，任何请求都哑着。`open_blend` 打开文件后必须调这里重注册，
+    并把返回值原样交给调用方当证据（只说「已打开」不算验过）。
+    """
+    dispatcher().ensure_timer()
+    tick = dispatcher().tick_ref
+    return {
+        "timer_registered": bool(bpy.app.timers.is_registered(tick)),
+        "timer_interval": dispatcher()._timer_interval,
+        "server_running": bool(_server is not None and _server.running),
+    }
 
 
 def status() -> dict:
