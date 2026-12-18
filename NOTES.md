@@ -275,10 +275,14 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
   对策是两本账：写成功后 `undo_push` + 自记账 `dirty_since_save=True`，
   `dirty = bpy.data.is_dirty or dirty_since_save`，`save_blend` / `open_blend` 成功清账，
   各返回里给 `dirty_source`（`own` / `is_dirty` / `both` / `none`）。
-- **`-b` 下的 `is_dirty` 是"粘"的**：`undo_push` 确实生效（`{'FINISHED'}`，随后 `is_dirty` 变 `True`），
-  但 `save_as_mainfile` **不会把它清回 `False`**（连存三次、`save_mainfile` 也一样）。
-  GUI 里保存会正常回落 `False`。所以 `-b` 用例只断言自记账那本账（`dirty_since_save is False`），
-  `is_dirty` 如实记录不断言；也正因为这样，自记账不是锦上添花，是这条闸唯一可靠的那本账。
+- **`is_dirty` 的刷新是异步的，两个方向都靠不住**：
+  - `-b`：`undo_push` 确实生效（`{'FINISHED'}`，随后 `is_dirty` 变 `True`），但 `save_as_mainfile`
+    **不会把它清回 `False`**（连存三次、`save_mainfile` 也一样）——一旦脏过就粘住。
+  - GUI：保存后**同一拍**读到的仍是陈旧的 `True`，等事件循环转一圈（实测 0.5 s）才变 `False`。
+    所以 `save_blend` 刚返回就调 `open_blend(force=False)` 可能被误拦一次（保守方向，不丢数据），
+    隔一次事件循环、或下一次工具往返就正常。
+  - 因此 `-b` 用例只断言自记账那本账（`dirty_since_save is False`），`is_dirty` 如实记录不断言；
+    也正因为这样，自记账不是锦上添花，是这条闸唯一可靠的那本账。
 - **`undo_push` 在 GUI 的脚本主循环里会失败**：`gui_dirty_gate.py` 手动 `pump()` 时
   `undo_pushed=false`；但真 timer 上下文里是 `{'FINISHED'}` + `is_dirty=True`（`probe_gui_push.py` 实测）。
   所以脚本驱动的 GUI 用例只记录 `undo_pushed` 的事实，不当断言；真机该验的在真机上验。

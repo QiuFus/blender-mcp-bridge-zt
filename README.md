@@ -201,6 +201,9 @@ python -m venv .venv
 - **`dirty` 硬闸**：当前场景有未保存修改、又没给 `force=True` 时直接拒（`DIRTY_FILE`），返回
   `is_dirty` / `dirty_source` / `dirty_since_save` / `filepath` / `object_count` / `hint_force`。
   判断是**两本账取或**：`dirty = bpy.data.is_dirty or 插件自记账 dirty_since_save`。
+  注意 `is_dirty` 是异步刷新的：GUI 里保存后**同一拍**读到的仍是陈旧的 `True`（下一拍才回落），
+  刚存完立刻 `open_blend` 可能被多拦一次（保守、不丢数据）；`-b` 下它一旦脏过就再也不回落 `False`，
+  所以真正的判据是自记账那本。
   GUI 下打开文件会弹「保存修改？」，那个弹窗 Agent 看不见、也点不了，所以这道闸只能放在工具侧。
 - **`dirty` 闸靠自记账，不能只看 `is_dirty`**（0.7.1 修的就是这个）：插件所有写操作都走 bmesh 直写 /
   属性直赋，绕过 undo 系统，`bpy.data.is_dirty` 会一直是 `False`。实测：启动 `False` → 保存 `False`
