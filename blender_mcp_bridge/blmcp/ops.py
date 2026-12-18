@@ -16,7 +16,57 @@ import bpy
 
 from . import capture, fingerprint, paths, protocol, state
 
-ADDON_VERSION = "0.7.0"
+ADDON_VERSION = "0.7.1"
+
+# ---- dirty 的两本账 -------------------------------------------------------
+# 所有写操作走 bmesh / 属性直赋，**绕过 undo 系统**，所以 `bpy.data.is_dirty` 一直是 False
+# （真机实测：bmesh 建完对象 + view_layer.update() 之后仍 False，只有 ed.undo_push 之后才 True）。
+# 只信 is_dirty 会有两个后果：agent 建的东西能被 open_blend 静默丢掉；用户的 Ctrl+Z 也撤不回来。
+# 因此：①写成功必须进 undo 栈；②另记一本自己的账，dirty = is_dirty or dirty_since_save。
+_DIRTY = {"since_save": False}
+
+
+def _mark_dirty() -> None:
+    _DIRTY["since_save"] = True
+
+
+def _clear_dirty() -> None:
+    _DIRTY["since_save"] = False
+
+
+def dirty_facts() -> dict:
+    """dirty 的四个事实：合起来的判断、来源、以及两本账各自的值。
+
+    `dirty_source`：`own`（只有自记账）/ `is_dirty`（只有 Blender 的旗标）/
+    `both` / `none`。分开报是为了下次出问题能一眼判是「is_dirty 没刷新」还是「我们的账没记」。
+    """
+    ui_dirty = bool(bpy.data.is_dirty)
+    own = bool(_DIRTY["since_save"])
+    if own and ui_dirty:
+        source = "both"
+    elif own:
+        source = "own"
+    elif ui_dirty:
+        source = "is_dirty"
+    else:
+        source = "none"
+    return {
+        "dirty": ui_dirty or own,
+        "dirty_source": source,
+        "is_dirty": ui_dirty,
+        "dirty_since_save": own,
+    }
+
+
+def _write_epilogue() -> dict:
+    """写成功后的统一收尾：把这一步推进 undo 栈（用户的 Ctrl+Z 才撤得回），再记自己的账。
+
+    push 失败**不影响主结果**，只把 `undo_pushed=false` 报出去 —— 场景确实改了，
+    不能因为进不了 undo 栈就说这次写失败。
+    """
+    pushed = _undo_push()
+    _mark_dirty()
+    return {"undo_pushed": pushed}
 
 
 def _scene():
@@ -49,7 +99,7 @@ def op_get_scene_state(params: dict) -> dict:
     return {
         "file": bpy.data.filepath,
         "filepath": bpy.data.filepath,
-        "dirty": bool(bpy.data.is_dirty),
+        **dirty_facts(),
         "frame": int(scene.frame_current),
         "frame_range": [int(scene.frame_start), int(scene.frame_end)],
         "fps": int(scene.render.fps),
@@ -242,6 +292,7 @@ def op_set_object_transform(params: dict) -> dict:
         "atomic": True,
         "before": {key: list(value) for key, value in before.items()},
         "after": {key: list(value) for key, value in after.items()},
+        **_write_epilogue(),
         "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
     }
 
@@ -405,6 +456,7 @@ def op_create_primitive(params: dict) -> dict:
         "scale": _vec(obj.scale),
         "dimensions": _vec(obj.dimensions),
         "vertices": len(obj.data.vertices) if getattr(obj, "data", None) else 0,
+        **_write_epilogue(),
         "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
     }
 
@@ -453,6 +505,7 @@ def op_delete_object(params: dict) -> dict:
         "deleted": True,
         "rolled_back": False,
         "atomic": True,
+        **_write_epilogue(),
         "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
     }
 
@@ -562,6 +615,7 @@ def op_set_material_color(params: dict) -> dict:
         "atomic": True,
         "before": {"diffuse_color": list(old_color)},
         "after": {"diffuse_color": [round(v, 6) for v in material.diffuse_color]},
+        **_write_epilogue(),
         "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
     }
 
@@ -639,6 +693,7 @@ def op_add_modifier(params: dict) -> dict:
         "rolled_back": False,
         "atomic": True,
         "params": _modifier_params_snapshot(mod),
+        **_write_epilogue(),
         "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
     }
 
@@ -727,6 +782,7 @@ def op_set_modifier_param(params: dict) -> dict:
         "atomic": True,
         "before": before,
         "after": _modifier_params_snapshot(mod),
+        **_write_epilogue(),
         "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
     }
 
@@ -789,6 +845,7 @@ def op_execute_code(params: dict) -> dict:
             exec(compile(code, "<blmcp>", "exec"), namespace)  # noqa: S102 - 这是本工具的功能
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         _refresh_view()
+        _mark_dirty()  # 代码可能什么都没改，但没法判断，按「改过」记账（与 undo_push 同一口径）
         state.mark_activity()
         return {
             "applied": True,
@@ -863,7 +920,7 @@ def _current_file_facts() -> dict:
     scene = bpy.context.scene
     return {
         "filepath": bpy.data.filepath,
-        "dirty": bool(bpy.data.is_dirty),
+        **dirty_facts(),
         "object_count": len(bpy.data.objects),
         "scene": scene.name if scene is not None else None,
     }
@@ -878,10 +935,13 @@ def op_open_blend(params: dict) -> dict:
        给模型看，装载不能当后门。
     2. **不预检文件头 magic**。`.blend` 的头部版本号编码规则不稳定，自己猜容易把好文件判坏、
        把坏文件判好。交给 `bpy.ops.wm.open_mainfile` 判，捕获异常把原始错误回显出去。
-    3. `is_dirty` 且 `force=False` 直接拒。GUI 下 Blender 会弹「保存修改？」，agent 拿不到
-       弹窗，只能靠这道闸；返回里带上 `is_dirty` / 当前 filepath / 对象数，让它自己决定。
-    4. 打开后 `bpy.data` 整体换掉、`bpy.app.timers` 被清空 —— socket 还活着但没人取活。
-       必须重注册 pump，并把 `timer_registered` 等事实回给调用方，不许只说「已打开」。
+    3. **脏就拒**（`dirty`，即 `is_dirty or dirty_since_save`）且 `force=False`。GUI 下 Blender 会弹
+       「保存修改？」，agent 拿不到弹窗，只能靠这道闸。**只看 `is_dirty` 不够**：本插件的写走
+       bmesh / 属性直赋，绕过 undo 系统，`is_dirty` 会一直是 False（真机实测），agent 刚建的对象
+       会在这里被静默丢掉。返回里带 `is_dirty` / `dirty_source` / 当前 filepath / 对象数。
+    4. `open_mainfile` 换掉整个 `bpy.data`。实测（5.3.1）**原 timer 仍注册着**，但我们仍重新
+       `ensure_pump()` 一次（幂等），并把 `timer_registered` 等事实回给调用方 —— 不许只说「已打开」。
+       真正要防的是「socket 活着但没人取活」，所以证据里必须有 pump 的注册态。
     """
     try:
         target = paths.validate_load_path(params.get("path"), params.get("roots"), ".blend")
@@ -894,10 +954,12 @@ def op_open_blend(params: dict) -> dict:
         raise protocol.BridgeError(
             "DIRTY_FILE",
             f"当前场景有未保存的修改（filepath={before['filepath'] or '（未保存到文件）'}，"
-            f"{before['object_count']} 个对象）。打开新文件会丢掉这些修改；"
-            "确认要丢掉就再调一次 open_blend 并传 force=True",
+            f"{before['object_count']} 个对象，dirty_source={before['dirty_source']}）。"
+            "打开新文件会丢掉这些修改；确认要丢掉就再调一次 open_blend 并传 force=True",
             applied=False,
-            is_dirty=True,
+            is_dirty=bool(before["is_dirty"]),
+            dirty_source=before["dirty_source"],
+            dirty_since_save=bool(before["dirty_since_save"]),
             filepath=before["filepath"],
             object_count=before["object_count"],
             hint_force=True,
@@ -917,10 +979,12 @@ def op_open_blend(params: dict) -> dict:
             object_count=len(bpy.data.objects),
         ) from exc
 
-    # 走到这里 bpy.data 已是新文件的；timers 被清空，pump 必须重注册
+    # 走到这里 bpy.data 已是新文件的；按 5.3.1 实测原 timer 仍注册着，但重注册是幂等的，
+    # 不能指望它 —— 打开后 pump 停了的话 socket 活着也没人取活。
     from . import runtime  # 局部 import：runtime → bridge_server → ops 会成环
 
     pump = runtime.ensure_pump()
+    _clear_dirty()  # 新文件按它自己的状态算脏，从磁盘装载的内容不算「未保存」
     landed = bpy.data.filepath
     same = os.path.normcase(os.path.abspath(landed or "")) == os.path.normcase(
         os.path.abspath(target)
@@ -951,7 +1015,7 @@ def op_open_blend(params: dict) -> dict:
             "object_count": len(objects),
             "objects": objects[:40],
             "objects_truncated": len(objects) > 40,
-            "dirty": bool(bpy.data.is_dirty),
+            **dirty_facts(),
             "addon_version": ADDON_VERSION,
             "blender_version": bpy.app.version_string,
             "pump": pump,
@@ -991,12 +1055,14 @@ def op_save_blend(params: dict) -> dict:
             "SAVE_FAILED", f"save_as_mainfile 返回了但目标文件不存在：{target}", path=target
         )
     facts = _file_facts(target)
+    _clear_dirty()  # 落盘了：自记账清掉（is_dirty 也由 Blender 自己清了）
     facts.update(
         {
             "applied": True,
             "rolled_back": False,
             "atomic": True,
             "previous_file": previous_file,
+            **dirty_facts(),
             "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
         }
     )

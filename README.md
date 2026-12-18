@@ -1,4 +1,4 @@
-# Blender MCP Bridge
+﻿# Blender MCP Bridge
 
 给外部 AI Agent 用的 Blender 桥接：**边建模边看视口**，并且能随时**暂停交接**。
 
@@ -25,7 +25,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.7.0**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.7.1**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -68,7 +68,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.7.0.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.7.1.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -198,21 +198,27 @@ python -m venv .venv
   `PATH_NOT_ALLOWED`），不会把半截错误交给 Blender。
 - **不预检文件头 magic**。坏文件交给 `wm.open_mainfile` 自己判，异常原样回显成
   `OPEN_FAILED: RuntimeError: ...` —— 手写 magic 判断只会比 Blender 更容易猜错。
-- **`dirty` 硬闸**：当前场景有未保存修改（`bpy.data.is_dirty`）且没给 `force=True` 时直接拒
-  （`DIRTY_FILE`），返回 `is_dirty` / `filepath` / `object_count`。GUI 下打开文件会弹「保存修改？」，
-  那个弹窗 Agent 看不见、也点不了，所以这道闸只能放在工具侧。
-- **打开后要重注册 timers**。`open_mainfile` 换掉整个 `bpy.data`，插件的 `bpy.app.timers` 回调
-  可能随之失效；不补这一步，socket 还活着但没人应答，表现是「连上了、调什么都超时」。
-  所以 `open_blend` 在打开后调 `runtime.ensure_pump()`，并把证据放进返回里：
+- **`dirty` 硬闸**：当前场景有未保存修改、又没给 `force=True` 时直接拒（`DIRTY_FILE`），返回
+  `is_dirty` / `dirty_source` / `dirty_since_save` / `filepath` / `object_count` / `hint_force`。
+  判断是**两本账取或**：`dirty = bpy.data.is_dirty or 插件自记账 dirty_since_save`。
+  GUI 下打开文件会弹「保存修改？」，那个弹窗 Agent 看不见、也点不了，所以这道闸只能放在工具侧。
+- **`dirty` 闸靠自记账，不能只看 `is_dirty`**（0.7.1 修的就是这个）：插件所有写操作都走 bmesh 直写 /
+  属性直赋，绕过 undo 系统，`bpy.data.is_dirty` 会一直是 `False`。实测：启动 `False` → 保存 `False`
+  → 建对象 `False` → `view_layer.update()` `False` → `bpy.ops.ed.undo_push()` `True`。所以每个改场景的
+  工具在成功后都会 `undo_push`（返回里带 `undo_pushed`）并把自己那本账置脏；`save_blend` / `open_blend`
+  成功后清账。副作用是**你的 Ctrl+Z 能撤回 Agent 的改动了**，退出 Blender 也会提示保存。
+- **打开后补一次 pump 注册**。`open_mainfile` 换掉整个 `bpy.data`；5.3.1 实测原 timer 仍注册着，
+  但不保证每个版本都如此，所以 `open_blend` 打开后仍调一次 `runtime.ensure_pump()`（幂等），
+  并把证据放进返回里：
 
   ```json
   {
     "filepath": "…\\低多边形树_九种_v1.blend", "filepath_matches": true,
     "object_count": 31, "objects": ["…"], "objects_truncated": false,
-    "dirty": false, "addon_version": "0.7.0", "blender_version": "5.3.1",
+    "dirty": false, "dirty_source": "none", "addon_version": "0.7.1", "blender_version": "5.3.1",
     "pump": {"timer_registered": true, "timer_interval": 0.02, "server_running": true},
     "self_check": {"ok": true, "filepath_matches": true, "objects_readable": 31,
-                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.7.0"}
+                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.7.1"}
   }
   ```
 
@@ -246,6 +252,9 @@ python -m venv .venv
   指纹回到调用前才算 `rolled_back: true`；否则如实返回 `atomic: false` 并给出 `scene.changed`。
 - 每次写的结果里都带 `applied` / `rolled_back` / `atomic` / `scene.changed`，
   用来回答"被打断时场景改了没有"。
+- 每次写成功后还会 `undo_push` 一步并带 `undo_pushed`（push 失败只记字段，不影响主结果），
+  再加上自记账 `dirty_since_save` —— 这样 `dirty` 能反映 bmesh 直写带来的修改，用户的 Ctrl+Z
+  也退得回来。
 - 恢复（`PAUSED → RUNNING`）之后，下一个写调用会先被 `NEED_SCENE_SYNC` 拦住，
   必须先调一次 `scene_sync` 重新读场景。
 
@@ -339,22 +348,21 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 1. `-NodeExe <路径>`
 2. 环境变量 `BLMCP_NODE`
 3. `PATH` 里的 `node`
-4. 都没有 → 第 18 步打印 **SKIP**，其余 17 步照跑，整体退出码仍是 0
+4. 都没有 → 第 18 步打印 **SKIP**，其余 18 步照跑，整体退出码仍是 0
 
 `check.ps1` 不硬依赖 node：没有时只是少验一条。但**给了路径却不给对的**不算"兼容"——`-NodeExe`
 或 `BLMCP_NODE` 指到一个不存在的文件时，第 18 步直接 **FAIL**、整体返回 1，**不会悄悄回退 PATH**
 （静默回退会把打错的路径当成能用，比直接跳过更坑）。
 
-`-Gui` 的两条：抓帧推流一条，写链路一条。后者**不手动推主线程队列**，让 Blender 自己的
-`bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟是手动 pump 的，
-覆盖不到 timers 这一层）。
+`-Gui` 的三条：抓帧推流、写链路、GUI dirty 闸。写链路那条**不手动推主线程队列**，让 Blender 自己的
+`bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟、以及 GUI dirty 闸那条都是手动 pump 的，覆盖不到 timers 这一层）。
 
-`check.ps1` 依次校验 18 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
+`check.ps1` 依次校验 19 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
 暂停状态机 + 写操作 + 四个建模工具 + 存盘/导出，43 项断言）、MCP 工具冒烟、暂停门控冒烟（对着假桥接跑，
 不需要 Blender，16 项断言）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio
 行上限把读循环打死）、宿主页面 SSE 结构、相位馈值、中文名 stdio 往返（cp936 环境下横幅必须报 UTF-8）、
 建模工具协议与错误分支、`open_blender` 复用与端口占用、写文件白名单与宿主页面端口冲突、
-补充指令送达与写操作硬闸（16 项断言）、读也挡一拍与收件箱落盘（22 项断言）、装载已有 `.blend`（白名单 / dirty 闸 / 证据字段 / 暂停与待读拦截）、**宿主页面脚本能跑**
+补充指令送达与写操作硬闸（16 项断言）、读也挡一拍与收件箱落盘（22 项断言）、装载已有 `.blend`（白名单 / dirty 闸 / 证据字段 / 暂停与待读拦截）、dirty 闸真机用例（`blender -b`，靠自记账验 `force=False` 拦截与 `force=True` 覆盖）、**宿主页面脚本能跑**
 （`node --check` + `vm` 里用最小 DOM 桩真执行：EventSource 构造、三个回调、发送按钮 onclick、
 2 秒 tick、`onopen` 之后 SSE 药丸变成"已连接"。node 按上面四条顺序解析，没有就 SKIP 不算失败）。
 全部通过才返回 0。

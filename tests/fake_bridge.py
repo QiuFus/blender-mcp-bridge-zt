@@ -24,7 +24,7 @@ TINY_JPEG = base64.b64decode(
 )
 
 
-FAKE_VERSION = "0.7.0"
+FAKE_VERSION = "0.7.1"
 
 
 def scene_state() -> dict:
@@ -383,6 +383,8 @@ def open_result(params: dict) -> dict:
             "message": "当前场景有未保存的修改；确认要丢掉就传 force=True",
             "applied": False,
             "is_dirty": True,
+            "dirty_source": "is_dirty",
+            "dirty_since_save": False,
             "filepath": FILE_STATE["filepath"],
             "object_count": FILE_STATE["object_count"],
             "hint_force": True,
@@ -403,6 +405,9 @@ def open_result(params: dict) -> dict:
         "objects": [f"Loaded_{i}" for i in range(LOADED_OBJECT_COUNT)],
         "objects_truncated": False,
         "dirty": False,
+        "dirty_source": "none",
+        "is_dirty": False,
+        "dirty_since_save": False,
         "addon_version": FAKE_VERSION,
         "blender_version": "5.3.1",
         "pump": {"timer_registered": True, "timer_interval": 0.02, "server_running": True},

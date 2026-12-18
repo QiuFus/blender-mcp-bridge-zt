@@ -265,8 +265,26 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
   （`OPEN_FAILED: RuntimeError: …`）。手写的 magic 判断只会比 Blender 更容易猜错，
   而且 `.blend` 允许压缩/不同版本，magic 不是唯一判据。
 - **dirty 闸不是可选项**：GUI 打开文件会弹「保存修改？」模态框，Agent 既看不见也点不了，
-  只能靠 `bpy.data.is_dirty` + `force=True` 显式确认。返回里必须带
-  `is_dirty` / `filepath` / `object_count`，否则模型无从判断要不要覆盖。
+  只能靠 `force=True` 显式确认。返回里必须带 `is_dirty` / `dirty_source` / `filepath` /
+  `object_count`，否则模型无从判断要不要覆盖。
+- **`bpy.data.is_dirty` 靠不住（0.7.1 修的坑）**：插件所有写操作走 bmesh 直写 / 属性直赋，
+  绕过 undo 系统，`is_dirty` 一直是 `False` —— 也就是说 `create_primitive` 之后
+  `open_blend(force=False)` 会**直接放行**，agent 刚建的对象静默消失，用户的 Ctrl+Z 也撤不回。
+  实测（5.3.1，GUI 逐条）：启动 `False` → 保存 `False` → bmesh 建对象 `False`
+  → `view_layer.update()` `False` → `bpy.ops.ed.undo_push()` `True`。
+  对策是两本账：写成功后 `undo_push` + 自记账 `dirty_since_save=True`，
+  `dirty = bpy.data.is_dirty or dirty_since_save`，`save_blend` / `open_blend` 成功清账，
+  各返回里给 `dirty_source`（`own` / `is_dirty` / `both` / `none`）。
+- **`-b` 下的 `is_dirty` 是"粘"的**：`undo_push` 确实生效（`{'FINISHED'}`，随后 `is_dirty` 变 `True`），
+  但 `save_as_mainfile` **不会把它清回 `False`**（连存三次、`save_mainfile` 也一样）。
+  GUI 里保存会正常回落 `False`。所以 `-b` 用例只断言自记账那本账（`dirty_since_save is False`），
+  `is_dirty` 如实记录不断言；也正因为这样，自记账不是锦上添花，是这条闸唯一可靠的那本账。
+- **`undo_push` 在 GUI 的脚本主循环里会失败**：`gui_dirty_gate.py` 手动 `pump()` 时
+  `undo_pushed=false`；但真 timer 上下文里是 `{'FINISHED'}` + `is_dirty=True`（`probe_gui_push.py` 实测）。
+  所以脚本驱动的 GUI 用例只记录 `undo_pushed` 的事实，不当断言；真机该验的在真机上验。
+- **旧的 dirty 用例为什么是假绿**：`open_blend_test.py` 的 dirty 由假桥接 `_test_set_file` 注入，
+  从未在真 Blender 里被写操作触发过。现在 `dirty_gate_real_test.py` 走真 `blender -b`，
+  假桥接那几条的注释里也标明了「只验逻辑分支」。
 - **打开后要重注册 pump**：`open_mainfile` 换掉整个 `bpy.data`，socket 还活着但可能没人取活，
   表现是「connected=true，调什么都超时」。`op_open_blend` 里 `from . import runtime`
   局部导入调 `ensure_pump()`，并把 `pump` / `self_check` 塞进返回 —— 证据优先。

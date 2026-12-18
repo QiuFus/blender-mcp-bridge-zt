@@ -51,7 +51,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.7.0")
+mcp = MCPServer("blender-mcp-bridge", version="0.7.1")
 
 HUMAN_HINT = "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
 HUMAN_MUST_CALL = "get_human_instructions"
@@ -297,6 +297,11 @@ async def bridge_status() -> str:
         current_file = {
             "filepath": scene_state.get("filepath") or scene_state.get("file"),
             "dirty": bool(scene_state.get("dirty")),
+            # 两本账分开报：own = 插件自己记的（写操作绕过 undo，is_dirty 抓不到），
+            # is_dirty = Blender 的旗标。dirty_true 是两者取或。
+            "dirty_source": scene_state.get("dirty_source"),
+            "is_dirty": bool(scene_state.get("is_dirty")),
+            "dirty_since_save": bool(scene_state.get("dirty_since_save")),
             "object_count": int(scene_state.get("object_count") or 0),
             "camera": scene_state.get("camera"),
             "blender_version": scene_state.get("blender_version"),
@@ -646,12 +651,16 @@ async def open_blend(path: str, force: bool = False) -> str:
     - 路径：绝对路径、`.blend`、文件必须存在，且必须落在 `--allow-save-root` 白名单内
       （读与写受同一套白名单约束）。`..`、白名单外、非 `.blend`、文件不存在一律拒。
     - 坏文件不预检：交给 Blender 自己判，失败时把 Blender 的原始错误原样回给你。
-    - 当前场景有未保存的修改时（`is_dirty`）默认拒绝，返回里有 `is_dirty` / 当前 `filepath` /
-      `object_count`；确认要丢掉再传 `force=True`。GUI 下 Blender 会弹「保存修改？」的窗，
-      agent 看不到也点不了，所以这道闸必须由你显式跨过。
-    - 打开后 bpy.data 整个换掉、addon 的 bpy.app.timers 被清空；工具会重注册 pump 并返回证据
-      （`filepath` / `object_count` / `objects` / `addon_version` / `pump.timer_registered` /
-      `self_check`）。`self_check.ok` 为 false 时说明这次装载后桥接可能哑了，别继续。
+    - 当前场景有未保存的修改时默认拒绝（`dirty` = `is_dirty` **或** 插件自记账
+      `dirty_since_save`）。只看 `is_dirty` 不够：本插件的写走 bmesh / 属性直赋、绕过 undo 系统，
+      `is_dirty` 会一直是 False，刚建的对象能被静默丢掉。拒绝时返回里有 `is_dirty` /
+      `dirty_source`（own / is_dirty / both / none）/ 当前 `filepath` / `object_count`；
+      确认要丢掉再传 `force=True`。GUI 下 Blender 会弹「保存修改？」的窗，agent 看不到也点不了，
+      所以这道闸必须由你显式跨过。
+    - 打开后 `bpy.data` 整个换掉。实测 5.3.1 原 timer 仍注册着，但工具仍会重新 ensure pump
+      （幂等）并返回证据：`filepath` / `object_count` / `objects` / `addon_version` /
+      `pump.timer_registered` / `self_check`。`self_check.ok` 为 false 时说明这次装载后桥接可能
+      哑了（socket 活着但没人取活），别继续。
     - 写操作：暂停期间报 AI_PAUSED；有待读补充指令时报 HUMAN_INTERRUPT。
     """
     _require_save_root("open_blend")

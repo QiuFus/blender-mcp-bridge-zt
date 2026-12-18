@@ -172,7 +172,7 @@ function Resolve-Node([string]$explicit) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '1/18 文件齐备'
+Write-Step '1/19 文件齐备'
 $required = @(
     'blender_mcp_bridge\blender_manifest.toml',
     'blender_mcp_bridge\__init__.py',
@@ -188,7 +188,7 @@ if ($missing.Count -eq 0) { Write-Pass "核心文件齐全（$($required.Count) 
 else { Write-Fail "缺少文件：$($missing -join ', ')" }
 
 # ---------------------------------------------------------------------------
-Write-Step '2/18 定位 Blender'
+Write-Step '2/19 定位 Blender'
 $resolved = Resolve-Blender $Blender
 if ($resolved.Error) {
     $Blender = ''  # 清空，后面的步骤统一跳过，避免拿无效路径去调用
@@ -204,7 +204,7 @@ if ($resolved.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '3/18 扩展 manifest 校验'
+Write-Step '3/19 扩展 manifest 校验'
 if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
     $output = Invoke-Capture $Blender @('--command', 'extension', 'validate', $ExtDir)
     if ($output -match 'Success parsing TOML') { Write-Pass 'manifest 合法' }
@@ -237,7 +237,7 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '4/18 代码可编译'
+Write-Step '4/19 代码可编译'
 $resolvedPy = Resolve-Python $Python
 $Py = ''
 if ($resolvedPy.Error) {
@@ -250,7 +250,7 @@ if ($resolvedPy.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '5/18 Blender 后台协议冒烟'
+Write-Step '5/19 Blender 后台协议冒烟'
 if ($Blender) {
     $smoke = Join-Path $Tests 'smoke_bridge.py'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $smoke)
@@ -266,7 +266,7 @@ if ($Blender) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '6/18 MCP 工具冒烟（对着假桥接，不需要 Blender）'
+Write-Step '6/19 MCP 工具冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $probe = Invoke-Capture $Py @('-c', 'import mcp')
     if ($LASTEXITCODE -ne 0) {
@@ -288,7 +288,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '7/18 暂停门控冒烟（对着假桥接，不需要 Blender）'
+Write-Step '7/19 暂停门控冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $pauseSmoke = Join-Path $Tests 'mcp_pause_smoke.py'
     $output = Invoke-Capture $Py @($pauseSmoke)
@@ -304,7 +304,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '8/18 大帧回归（BridgeClient 真实路径）'
+Write-Step '8/19 大帧回归（BridgeClient 真实路径）'
 if ($Py) {
     $frameTest = Join-Path $Tests 'client_frame_test.py'
     $output = Invoke-Capture $Py @($frameTest)
@@ -320,7 +320,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '9/18 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
+Write-Step '9/19 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $sseTest = Join-Path $Tests 'host_sse_test.py'
     $output = Invoke-Capture $Py @($sseTest)
@@ -336,7 +336,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '10/18 相位馈值（新起 server 首调 bridge_status）'
+Write-Step '10/19 相位馈值（新起 server 首调 bridge_status）'
 if ($Py) {
     $gateTest = Join-Path $Tests 'gate_parity_test.py'
     $output = Invoke-Capture $Py @($gateTest)
@@ -352,7 +352,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '11/18 中文名 stdio 往返（cp936 环境，不需要 Blender）'
+Write-Step '11/19 中文名 stdio 往返（cp936 环境，不需要 Blender）'
 if ($Py) {
     $utf8Test = Join-Path $Tests 'utf8_stdio_test.py'
     $output = Invoke-Capture $Py @($utf8Test)
@@ -368,7 +368,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '12/18 建模工具协议与错误分支（真 server + 假桥接，不需要 Blender）'
+Write-Step '12/19 建模工具协议与错误分支（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $modelingTest = Join-Path $Tests 'modeling_tools_test.py'
     $output = Invoke-Capture $Py @($modelingTest)
@@ -384,7 +384,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '13/18 open_blender 复用与端口占用（不需要 Blender）'
+Write-Step '13/19 open_blender 复用与端口占用（不需要 Blender）'
 if ($Py) {
     $openTest = Join-Path $Tests 'open_blender_test.py'
     $output = Invoke-Capture $Py @($openTest)
@@ -399,7 +399,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '14/18 写文件白名单与宿主页面端口（不需要 Blender）'
+Write-Step '14/19 写文件白名单与宿主页面端口（不需要 Blender）'
 if ($Py) {
     $saveTest = Join-Path $Tests 'save_export_test.py'
     $output = Invoke-Capture $Py @($saveTest)
@@ -415,7 +415,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '15/18 补充指令送达与写操作硬闸（真 server + 假桥接 + 宿主页面）'
+Write-Step '15/19 补充指令送达与写操作硬闸（真 server + 假桥接 + 宿主页面）'
 if ($Py) {
     $humanTest = Join-Path $Tests 'human_gate_test.py'
     $output = Invoke-Capture $Py @($humanTest)
@@ -431,7 +431,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '16/18 读也挡一拍与收件箱落盘（真 server + 假桥接，不需要 Blender）'
+Write-Step '16/19 读也挡一拍与收件箱落盘（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $deliveryTest = Join-Path $Tests 'human_delivery_test.py'
     $output = Invoke-Capture $Py @($deliveryTest)
@@ -447,7 +447,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '17/18 装载已有 .blend（真 server + 假桥接，不需要 Blender）'
+Write-Step '17/19 装载已有 .blend（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $openTest = Join-Path $Tests 'open_blend_test.py'
     $output = Invoke-Capture $Py @($openTest)
@@ -463,7 +463,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '18/18 宿主页面脚本能跑（真 JS 引擎；没有 node 就跳过）'
+Write-Step '18/19 宿主页面脚本能跑（真 JS 引擎；没有 node 就跳过）'
 $nodeResolved = Resolve-Node $NodeExe
 if ($nodeResolved.Error) {
     # 明确给了路径却不存在：直接判失败，不回退 PATH（否则"打错的路径"也会被当成通过）
@@ -494,8 +494,28 @@ elseif ($Py) {
 }
 
 # ---------------------------------------------------------------------------
+Write-Step '19/19 dirty 闸真机用例（blender -b；没有 Blender 就跳过）'
+if ($Blender) {
+    $dirtyLog = Join-Path $env:TEMP 'blmcp_dirty_gate_step19.log'
+    $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1',
+        '--python', (Join-Path $Tests 'dirty_gate_real_test.py'))
+    Set-Content -LiteralPath $dirtyLog -Value $output -Encoding utf8
+    if ($output -match 'DIRTY_GATE OK') {
+        $passed = ([regex]::Matches($output, '"ok": true')).Count
+        Write-Pass "真 Blender 里 dirty 闸挡得住 agent 的写（$passed 项断言：undo 进栈、自记账单独也拦、force 后旧对象消失）"
+    }
+    else {
+        Write-Fail 'dirty 闸真机用例没过（写操作没进 undo 栈 / 自记账没生效）'
+        Show-Tail $output 30
+    }
+}
+else {
+    Write-Skip '跳过：没有可用的 Blender（这条必须真 Blender，假桥接注入 dirty 验不到）'
+}
+
+# ---------------------------------------------------------------------------
 if ($Gui) {
-    Write-Step '附加 1/2：GUI 抓帧验证（会弹出 Blender 窗口）'
+    Write-Step '附加 1/3：GUI 抓帧验证（会弹出 Blender 窗口）'
     if ($Blender) {
         $resultPath = Join-Path $Tests '_gui_result.json'
         if (Test-Path -LiteralPath $resultPath) { Remove-Item -LiteralPath $resultPath -Force }
@@ -513,7 +533,7 @@ if ($Gui) {
         Write-Skip '跳过：没有可用的 Blender'
     }
 
-    Write-Step '附加 2/2：GUI 写链路（Blender 自己的 timers，不手动 pump）'
+    Write-Step '附加 2/3：GUI 写链路（Blender 自己的 timers，不手动 pump）'
     if ($Blender) {
         $writeResult = Join-Path $Tests '_gui_write_result.json'
         if (Test-Path -LiteralPath $writeResult) { Remove-Item -LiteralPath $writeResult -Force }
@@ -525,6 +545,24 @@ if ($Gui) {
             Write-Pass '暂停交接与结构化写在真实事件循环下正常'
         } else {
             Write-Fail 'GUI 写链路没有产出结果'
+            Show-Tail $output 20
+        }
+    } else {
+        Write-Skip '跳过：没有可用的 Blender'
+    }
+
+    Write-Step '附加 3/3：GUI dirty 闸（保存之后的新改动仍要拦住 open_blend）'
+    if ($Blender) {
+        $dirtyGuiResult = Join-Path $Tests '_gui_dirty_gate_result.json'
+        if (Test-Path -LiteralPath $dirtyGuiResult) { Remove-Item -LiteralPath $dirtyGuiResult -Force }
+        $output = Invoke-Capture $Blender @('--factory-startup', '--python', (Join-Path $Tests 'gui_dirty_gate.py'))
+        if ((Test-Path -LiteralPath $dirtyGuiResult) -and -not ((Get-Content -LiteralPath $dirtyGuiResult -Raw) -match '"failures": \[\s*\]')) {
+            Write-Fail 'GUI dirty 闸失败'
+            Show-Tail (Get-Content -LiteralPath $dirtyGuiResult -Raw) 25
+        } elseif ($output -match 'GUI_DIRTY_GATE OK') {
+            Write-Pass '保存清掉自己的账，下一次写又置上；force=False 仍被 DIRTY_FILE 拒'
+        } else {
+            Write-Fail 'GUI dirty 闸没有产出结果'
             Show-Tail $output 20
         }
     } else {

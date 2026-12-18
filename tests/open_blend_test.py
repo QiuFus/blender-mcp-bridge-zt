@@ -157,7 +157,7 @@ async def stage_whitelist_and_dirty(session) -> None:
     check("open_blend_self_check_evidence",
           (body.get("self_check") or {}).get("ok") is True
           and (body.get("pump") or {}).get("timer_registered") is True
-          and body.get("addon_version") == "0.7.0",
+          and body.get("addon_version") == "0.7.1",
           json.dumps(body.get("self_check"), ensure_ascii=False)[:160])
 
     # 现在文件已经装上了；把当前场景摆成「有未保存修改」，再试一次不带 force（下个 stage 做）
@@ -169,7 +169,13 @@ async def stage_whitelist_and_dirty(session) -> None:
 
 
 async def stage_dirty_gate(session) -> None:
-    """dirty 闸：假桥接通过 `_test_set_file` 摆状态，等价于真插件里 bpy.data.is_dirty。"""
+    """dirty 闸：**只验逻辑分支**。
+
+    dirty 由假桥接 `_test_set_file` 注入，等价于"插件已经报 dirty"这件事本身。
+    真实 Blender 里 dirty 从哪来（bmesh 直写不置 is_dirty、必须靠自记账）由
+    `dirty_gate_real_test.py`（真 `blender -b`）与 `gui_dirty_gate.py`（GUI）验，
+    不要以为这条能替代它们 —— 0.7.0 就是只靠注入才漏了真机失效。
+    """
     target = str(make_blend("next.blend"))
 
     set_dirty()
