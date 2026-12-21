@@ -33,6 +33,8 @@ OP_DUPLICATE_OBJECT = "duplicate_object"
 OP_RENAME_OBJECT = "rename_object"
 OP_SELECT_OBJECTS = "select_objects"
 OP_SET_PARENT = "set_parent"
+OP_SET_VISIBILITY = "set_visibility"
+OP_SET_VIEW = "set_view"
 OP_SUBSCRIBE = "subscribe"
 OP_UNSUBSCRIBE = "unsubscribe"
 
@@ -55,6 +57,7 @@ WRITE_OPS = frozenset(
         OP_RENAME_OBJECT,
         OP_SELECT_OBJECTS,
         OP_SET_PARENT,
+        OP_SET_VISIBILITY,
     }
 )
 

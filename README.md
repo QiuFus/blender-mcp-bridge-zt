@@ -25,7 +25,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.9.1**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.9.2**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -68,7 +68,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.9.1.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.9.2.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -124,8 +124,10 @@ python -m venv .venv
 | `rename_object` | 只改对象名；mesh 数据名与材质名不跟改 | 写（结构化，原子） |
 | `select_objects` | 选中一批对象（`mode=replace/add`），最后一个设为 active，可接 `export_glb(selection=true)` | 写（结构化，原子） |
 | `set_parent` | 设父级 / `parent=null` 解父；`keep_transform=true` 用 `matrix_parent_inverse` 保住世界矩阵 | 写（结构化，原子） |
+| `set_visibility` | 改 `hide_viewport` / `hide_render`（原生属性，不是 `hide_set()`）；`name` 或 `names`，至少给一个开关 | 写（结构化，原子） |
+| `set_view` | 把当前 3D 视口切到 front/back/left/right/top/bottom，可选 `frame_all`；后台模式报 `NO_VIEWPORT` | 只读（不改场景、不置脏） |
 | `set_material_color` | 建/改材质并设 `diffuse_color`（Solid 模式看的就是它） | 写（结构化，原子） |
-| `add_modifier` | 加修改器：subsurf / mirror / array / decimate / bevel，可带初始参数 | 写（结构化，原子） |
+| `add_modifier` | 加修改器：subsurf / mirror / array / decimate / bevel / boolean（布尔只挂不 apply），可带初始参数 | 写（结构化，原子） |
 | `set_modifier_param` | 改修改器参数，键名用 Blender 原生名 | 写（结构化，原子） |
 | `set_shading` | 切 smooth / flat；给 `auto_smooth_angle` 时加一个 `Smooth by Angle` 修改器（5.3.1 实测） | 写（结构化，原子） |
 | `save_blend` | 另存为 `.blend`，**受白名单约束**，返回绝对路径与大小。存盘**不算场景变化**，`scene.changed` 仍是 `false`，是否落盘看 `path` 与 `bytes` | 写盘 |
@@ -153,6 +155,19 @@ python -m venv .venv
   `decimate_type` 对外收 `COLLAPSE / PLANAR / UNSUBDIV`，5.3.1 原生值为
   `COLLAPSE / UNSUBDIV / DISSOLVE`，`PLANAR` 会映射成 `DISSOLVE`（返回里报原生值）；
   `bevel` 的 `angle_limit` 用**度**（内部转弧度），`limit_method` 的 `VCOORD` 映射成 `VGROUP`。
+- `boolean` 走同一条 `add_modifier` 路径（不另起 op）：`operation` 取 `DIFFERENCE / UNION /
+  INTERSECT`，`solver` 取 `EXACT / FAST`，`object` 必填且必须是另一个 MESH，另有 `use_self` /
+  `use_hole_tolerant`。5.3.1 的原生 solver 是 `FLOAT / EXACT / MANIFOLD`（没有 `FAST`），
+  `FAST` 在返回里如实映射成 `FLOAT`。主对象/操作数非 MESH、操作数缺失或与主对象同名（自挖）
+  都报 `BAD_REQUEST` / `NOT_FOUND`，且**先校验再建修改器**，失败不会留下半成品。
+  布尔**只挂修改器、不 apply**，保留后续按件可改的粒度（和「不做 join」同一原则）。
+- `set_visibility` 改的是原生 `obj.hide_viewport` / `obj.hide_render`，**不是** `obj.hide_set()`
+  （那个是绑选择集的视口算子，语义不一样）。`name` 与 `names` 二选一（1–500 条），
+  部分不存在进 `not_found`，全部不存在才报 `NOT_FOUND`；`hide_viewport` / `hide_render`
+  至少给一个，返回每个对象的现值。
+- `set_view` 是**只读**：只动当前 3D 视口的标准视角，不改对象/材质、不置脏、不进 `WRITE_OPS`。
+  六个 preset 都映射到 `view_axis`；`frame_all=true` 再取景全部。`blender -b` 没有视口，
+  统一报 `NO_VIEWPORT`。
 - `set_shading` 的自动平滑在 5.3.1 里落的是修改器：它会给对象加一个
   **`Smooth by Angle`（NODES）**，角度在 node_group 的 `Input_1` 上；重复设置复用同一个。
   返回的 `auto_smooth.method="modifier"` 与 `modifiers` 列表如实反映它（用户和后续工具都看得见）。
@@ -252,10 +267,10 @@ python -m venv .venv
   {
     "filepath": "…\\低多边形树_九种_v1.blend", "filepath_matches": true,
     "object_count": 31, "objects": ["…"], "objects_truncated": false,
-    "dirty": false, "dirty_source": "none", "addon_version": "0.9.1", "blender_version": "5.3.1",
+    "dirty": false, "dirty_source": "none", "addon_version": "0.9.2", "blender_version": "5.3.1",
     "pump": {"timer_registered": true, "timer_interval": 0.02, "server_running": true},
     "self_check": {"ok": true, "filepath_matches": true, "objects_readable": 31,
-                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.9.1"}
+                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.9.2"}
   }
   ```
 
@@ -375,7 +390,7 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 
 ```powershell
 .\check.ps1                       # 只跑后台测试（不弹窗）
-.\check.ps1 -Gui                  # 额外跑两条 GUI 用例，会短暂打开 Blender 窗口
+.\check.ps1 -Gui                  # 额外跑四条 GUI 用例，会短暂打开 Blender 窗口
 .\check.ps1 -Blender "C:\path\to\blender.exe"   # 自动探测不到时才需要
 .\check.ps1 -NodeExe "C:\path\to\node.exe"      # 第 18 步要用真 JS 引擎，给 node 路径
 ```
@@ -385,7 +400,7 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 1. `-NodeExe <路径>`
 2. 环境变量 `BLMCP_NODE`
 3. `PATH` 里的 `node`
-4. 都没有 → 第 18 步打印 **SKIP**，其余 18 步照跑，整体退出码仍是 0
+4. 都没有 → 第 18 步打印 **SKIP**，其余 21 步照跑，整体退出码仍是 0
 
 `check.ps1` 不硬依赖 node：没有时只是少验一条。但**给了路径却不给对的**不算"兼容"——`-NodeExe`
 或 `BLMCP_NODE` 指到一个不存在的文件时，第 18 步直接 **FAIL**、整体返回 1，**不会悄悄回退 PATH**

@@ -172,7 +172,7 @@ function Resolve-Node([string]$explicit) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '1/21 文件齐备'
+Write-Step '1/22 文件齐备'
 $required = @(
     'blender_mcp_bridge\blender_manifest.toml',
     'blender_mcp_bridge\__init__.py',
@@ -188,7 +188,7 @@ if ($missing.Count -eq 0) { Write-Pass "核心文件齐全（$($required.Count) 
 else { Write-Fail "缺少文件：$($missing -join ', ')" }
 
 # ---------------------------------------------------------------------------
-Write-Step '2/21 定位 Blender'
+Write-Step '2/22 定位 Blender'
 $resolved = Resolve-Blender $Blender
 if ($resolved.Error) {
     $Blender = ''  # 清空，后面的步骤统一跳过，避免拿无效路径去调用
@@ -204,7 +204,7 @@ if ($resolved.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '3/21 扩展 manifest 校验'
+Write-Step '3/22 扩展 manifest 校验'
 if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
     $output = Invoke-Capture $Blender @('--command', 'extension', 'validate', $ExtDir)
     if ($output -match 'Success parsing TOML') { Write-Pass 'manifest 合法' }
@@ -237,7 +237,7 @@ if ($Blender -and (Test-Path -LiteralPath $ExtDir)) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '4/21 代码可编译'
+Write-Step '4/22 代码可编译'
 $resolvedPy = Resolve-Python $Python
 $Py = ''
 if ($resolvedPy.Error) {
@@ -250,7 +250,7 @@ if ($resolvedPy.Error) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '5/21 Blender 后台协议冒烟'
+Write-Step '5/22 Blender 后台协议冒烟'
 if ($Blender) {
     $smoke = Join-Path $Tests 'smoke_bridge.py'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $smoke)
@@ -266,7 +266,7 @@ if ($Blender) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '6/21 MCP 工具冒烟（对着假桥接，不需要 Blender）'
+Write-Step '6/22 MCP 工具冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $probe = Invoke-Capture $Py @('-c', 'import mcp')
     if ($LASTEXITCODE -ne 0) {
@@ -288,7 +288,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '7/21 暂停门控冒烟（对着假桥接，不需要 Blender）'
+Write-Step '7/22 暂停门控冒烟（对着假桥接，不需要 Blender）'
 if ($Py) {
     $pauseSmoke = Join-Path $Tests 'mcp_pause_smoke.py'
     $output = Invoke-Capture $Py @($pauseSmoke)
@@ -304,7 +304,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '8/21 大帧回归（BridgeClient 真实路径）'
+Write-Step '8/22 大帧回归（BridgeClient 真实路径）'
 if ($Py) {
     $frameTest = Join-Path $Tests 'client_frame_test.py'
     $output = Invoke-Capture $Py @($frameTest)
@@ -320,7 +320,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '9/21 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
+Write-Step '9/22 宿主页面 SSE 结构（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $sseTest = Join-Path $Tests 'host_sse_test.py'
     $output = Invoke-Capture $Py @($sseTest)
@@ -336,7 +336,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '10/21 相位馈值（新起 server 首调 bridge_status）'
+Write-Step '10/22 相位馈值（新起 server 首调 bridge_status）'
 if ($Py) {
     $gateTest = Join-Path $Tests 'gate_parity_test.py'
     $output = Invoke-Capture $Py @($gateTest)
@@ -352,7 +352,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '11/21 中文名 stdio 往返（cp936 环境，不需要 Blender）'
+Write-Step '11/22 中文名 stdio 往返（cp936 环境，不需要 Blender）'
 if ($Py) {
     $utf8Test = Join-Path $Tests 'utf8_stdio_test.py'
     $output = Invoke-Capture $Py @($utf8Test)
@@ -368,7 +368,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '12/21 建模工具协议与错误分支（真 server + 假桥接，不需要 Blender）'
+Write-Step '12/22 建模工具协议与错误分支（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $modelingTest = Join-Path $Tests 'modeling_tools_test.py'
     $output = Invoke-Capture $Py @($modelingTest)
@@ -384,7 +384,7 @@ if ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '13/21 open_blender 复用与端口占用（不需要 Blender）'
+Write-Step '13/22 open_blender 复用与端口占用（不需要 Blender）'
 if ($Py) {
     $openTest = Join-Path $Tests 'open_blender_test.py'
     $output = Invoke-Capture $Py @($openTest)
@@ -399,7 +399,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '14/21 写文件白名单与宿主页面端口（不需要 Blender）'
+Write-Step '14/22 写文件白名单与宿主页面端口（不需要 Blender）'
 if ($Py) {
     $saveTest = Join-Path $Tests 'save_export_test.py'
     $output = Invoke-Capture $Py @($saveTest)
@@ -415,7 +415,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '15/21 补充指令送达与写操作硬闸（真 server + 假桥接 + 宿主页面）'
+Write-Step '15/22 补充指令送达与写操作硬闸（真 server + 假桥接 + 宿主页面）'
 if ($Py) {
     $humanTest = Join-Path $Tests 'human_gate_test.py'
     $output = Invoke-Capture $Py @($humanTest)
@@ -431,7 +431,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '16/21 读也挡一拍与收件箱落盘（真 server + 假桥接，不需要 Blender）'
+Write-Step '16/22 读也挡一拍与收件箱落盘（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $deliveryTest = Join-Path $Tests 'human_delivery_test.py'
     $output = Invoke-Capture $Py @($deliveryTest)
@@ -447,7 +447,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '17/21 装载已有 .blend（真 server + 假桥接，不需要 Blender）'
+Write-Step '17/22 装载已有 .blend（真 server + 假桥接，不需要 Blender）'
 if ($Py) {
     $openTest = Join-Path $Tests 'open_blend_test.py'
     $output = Invoke-Capture $Py @($openTest)
@@ -463,7 +463,7 @@ if ($Py) {
     Write-Skip '跳过：没有可用的 Python'
 }
 
-Write-Step '18/21 宿主页面脚本能跑（真 JS 引擎；没有 node 就跳过）'
+Write-Step '18/22 宿主页面脚本能跑（真 JS 引擎；没有 node 就跳过）'
 $nodeResolved = Resolve-Node $NodeExe
 if ($nodeResolved.Error) {
     # 明确给了路径却不存在：直接判失败，不回退 PATH（否则"打错的路径"也会被当成通过）
@@ -494,7 +494,7 @@ elseif ($Py) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '19/21 dirty 闸真机用例（blender -b；没有 Blender 就跳过）'
+Write-Step '19/22 dirty 闸真机用例（blender -b；没有 Blender 就跳过）'
 if ($Blender) {
     $dirtyLog = Join-Path $env:TEMP 'blmcp_dirty_gate_step19.log'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1',
@@ -514,7 +514,7 @@ else {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '20/21 几何断言（真 blender -b：图元计数 / decimate 降面 / bevel 加顶点 / 着色）'
+Write-Step '20/22 几何断言（真 blender -b：图元计数 / decimate 降面 / bevel 加顶点 / 着色）'
 if ($Blender) {
     $geometryLog = Join-Path $env:TEMP 'blmcp_geometry_step20.log'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1',
@@ -522,7 +522,7 @@ if ($Blender) {
     Set-Content -LiteralPath $geometryLog -Value $output -Encoding utf8
     if ($output -match 'GEOMETRY OK') {
         $passed = ([regex]::Matches($output, '"ok": true')).Count
-        Write-Pass "几何计数按事实对上（$passed 项断言：ico 12/21 与 42/80、cone 13/13、circle 8/1 与 8/0、旧默认 sphere 482）"
+        Write-Pass "几何计数按事实对上（$passed 项断言：ico 12/20 与 42/80、cone 13/13、circle 8/1 与 8/0、旧默认 sphere 482）"
     }
     else {
         Write-Fail '几何断言没过（图元参数/decimate/bevel/着色有一项不对）'
@@ -534,7 +534,7 @@ else {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '21/21 组装断言（真 blender -b：批量删/undo、复制、改名、相对变换、选择+导出、设父）'
+Write-Step '21/22 组装断言（真 blender -b：批量删/undo、复制、改名、相对变换、选择+导出、设父）'
 if ($Blender) {
     $assemblyLog = Join-Path $env:TEMP 'blmcp_assembly_step21.log'
     $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1',
@@ -554,8 +554,28 @@ else {
 }
 
 # ---------------------------------------------------------------------------
+Write-Step '22/22 批 C 断言（真 blender -b：boolean 挖洞 / set_visibility / set_view NO_VIEWPORT）'
+if ($Blender) {
+    $phase7cLog = Join-Path $env:TEMP 'blmcp_phase7c_step22.log'
+    $output = Invoke-Capture $Blender @('-b', '--factory-startup', '--python-exit-code', '1',
+        '--python', (Join-Path $Tests 'phase7c_test.py'))
+    Set-Content -LiteralPath $phase7cLog -Value $output -Encoding utf8
+    if ($output -match 'PHASE7C OK') {
+        $passed = ([regex]::Matches($output, '"ok": true')).Count
+        Write-Pass "批 C 断言全绿（$passed 项：boolean 12 顶点 / 12 面、操作数校验、FAST→FLOAT、可见性原生属性、set_view NO_VIEWPORT）"
+    }
+    else {
+        Write-Fail '批 C 断言没过（boolean / set_visibility / set_view 有一项不对）'
+        Show-Tail $output 30
+    }
+}
+else {
+    Write-Skip '跳过：没有可用的 Blender（boolean 几何变化必须真 Blender）'
+}
+
+# ---------------------------------------------------------------------------
 if ($Gui) {
-    Write-Step '附加 1/3：GUI 抓帧验证（会弹出 Blender 窗口）'
+    Write-Step '附加 1/4：GUI 抓帧验证（会弹出 Blender 窗口）'
     if ($Blender) {
         $resultPath = Join-Path $Tests '_gui_result.json'
         if (Test-Path -LiteralPath $resultPath) { Remove-Item -LiteralPath $resultPath -Force }
@@ -573,7 +593,7 @@ if ($Gui) {
         Write-Skip '跳过：没有可用的 Blender'
     }
 
-    Write-Step '附加 2/3：GUI 写链路（Blender 自己的 timers，不手动 pump）'
+    Write-Step '附加 2/4：GUI 写链路（Blender 自己的 timers，不手动 pump）'
     if ($Blender) {
         $writeResult = Join-Path $Tests '_gui_write_result.json'
         if (Test-Path -LiteralPath $writeResult) { Remove-Item -LiteralPath $writeResult -Force }
@@ -591,7 +611,7 @@ if ($Gui) {
         Write-Skip '跳过：没有可用的 Blender'
     }
 
-    Write-Step '附加 3/3：GUI dirty 闸（保存之后的新改动仍要拦住 open_blend）'
+    Write-Step '附加 3/4：GUI dirty 闸（保存之后的新改动仍要拦住 open_blend）'
     if ($Blender) {
         $dirtyGuiResult = Join-Path $Tests '_gui_dirty_gate_result.json'
         if (Test-Path -LiteralPath $dirtyGuiResult) { Remove-Item -LiteralPath $dirtyGuiResult -Force }
@@ -603,6 +623,24 @@ if ($Gui) {
             Write-Pass '保存清掉自己的账，下一次写又置上；force=False 仍被 DIRTY_FILE 拒'
         } else {
             Write-Fail 'GUI dirty 闸没有产出结果'
+            Show-Tail $output 20
+        }
+    } else {
+        Write-Skip '跳过：没有可用的 Blender'
+    }
+
+    Write-Step '附加 4/4：GUI 0.9.2 验收（boolean 挖洞 + set_view 六视角 + 两张截图）'
+    if ($Blender) {
+        $gui092Result = Join-Path $Tests '_gui_092_result.json'
+        if (Test-Path -LiteralPath $gui092Result) { Remove-Item -LiteralPath $gui092Result -Force }
+        $output = Invoke-Capture $Blender @('--factory-startup', '--python', (Join-Path $Tests 'gui_092.py'))
+        if ((Test-Path -LiteralPath $gui092Result) -and -not ((Get-Content -LiteralPath $gui092Result -Raw) -match '"failures": \[\s*\]')) {
+            Write-Fail 'GUI 0.9.2 验收失败'
+            Show-Tail (Get-Content -LiteralPath $gui092Result -Raw) 25
+        } elseif ($output -match 'GUI 092 OK') {
+            Write-Pass 'boolean 挖洞可见、front 视线 +Y、六个 preset 全过；截图 acceptance\0.9.2_boolean_hole.png / 0.9.2_set_view.png'
+        } else {
+            Write-Fail 'GUI 0.9.2 验收没有产出结果'
             Show-Tail $output 20
         }
     } else {

@@ -361,3 +361,26 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
   `["SelA", "SelB"]` 两个带 mesh 的节点（2388 B），明显小于全场景导出。
 - `check.ps1` 第 21 步跑 `tests/assembly_test.py`（真 `blender -b`，38 项断言，判据
   `ASSEMBLY OK`）；没有 Blender 时 SKIP 并退出 0。第 20 步几何断言不退步。
+
+## 批 C 第一小批（0.9.2）实测
+
+- **boolean 的 5.3.1 原生枚举**：`operation = INTERSECT / UNION / DIFFERENCE`；
+  `solver = FLOAT / EXACT / MANIFOLD`，**没有 `FAST`**。所以对外收 `EXACT / FAST`，
+  `FAST` 在别名表里映射成原生 `FLOAT`，返回一律报原生值。`use_self` / `use_hole_tolerant`
+  在 5.3.1 的 `BooleanModifier` 上都存在。
+- **只挂不 apply**：立方 + 立方 DIFFERENCE（`-b`）后基础 mesh 仍是 8 顶点 / 6 面，
+  求值后 12 顶点 / 12 面；GUI 里立方 + 32 边圆柱穿洞求值后 72 顶点 / 48 面。
+  修改器留在 `obj.modifiers` 里，后续还能改参数或删掉。
+- **先校验后建修改器**：操作数缺失/不存在报 `NOT_FOUND`，非 MESH 或自挖报 `BAD_REQUEST`；
+  这些错误发生时对象上不会多出半个 boolean 修改器。
+- **visibility 用原生属性**：`set_visibility` 改的是 `hide_viewport` / `hide_render`，
+  不是 `hide_set()`。批量里 `VisA` + `VisB` + 不存在的名字 → `count=2`、
+  `not_found=["NoSuchVis"]`，两个原生属性读回都是 `True`；全不存在才 `NOT_FOUND`。
+- **set_view 的视口更新**：`bpy.ops.view3d.view_axis` 会立刻写 `region.data.view_rotation`，
+  但 `region.data.view_matrix` 要等一次重绘才刷新。断言视线方向必须用
+  `view_rotation @ (0,0,-1)`，读 `view_matrix` 会拿到上一帧的斜视角。
+  front 实测方向 `(0, 1, 0)`（点积 1.0）。`blender -b` 下 `bpy.app.background=True`，
+  即使 `window_manager` 里还挂着 screen，也统一报 `NO_VIEWPORT`。
+- `check.ps1` 第 22 步跑 `tests/phase7c_test.py`（真 `blender -b`，22 项断言，判据
+  `PHASE7C OK`）；`-Gui` 附加第 4 条跑 `tests/gui_092.py`（六个 preset + front 视线断言 +
+  两张截图），判据 `GUI 092 OK`。

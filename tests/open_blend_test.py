@@ -157,7 +157,7 @@ async def stage_whitelist_and_dirty(session) -> None:
     check("open_blend_self_check_evidence",
           (body.get("self_check") or {}).get("ok") is True
           and (body.get("pump") or {}).get("timer_registered") is True
-          and body.get("addon_version") == "0.9.1",
+          and body.get("addon_version") == "0.9.2",
           json.dumps(body.get("self_check"), ensure_ascii=False)[:160])
 
     # 现在文件已经装上了；把当前场景摆成「有未保存修改」，再试一次不带 force（下个 stage 做）

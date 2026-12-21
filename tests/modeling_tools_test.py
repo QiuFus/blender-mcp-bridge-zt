@@ -117,7 +117,7 @@ async def stage_running() -> None:
             expected = {"open_blender", "create_primitive", "delete_object",
                         "set_material_color", "add_modifier", "set_modifier_param",
                         "set_shading", "duplicate_object", "rename_object",
-                        "select_objects", "set_parent"}
+                        "select_objects", "set_parent", "set_visibility", "set_view"}
             check("tools_listed", expected <= tools, f"missing={sorted(expected - tools)}")
 
             created = await session.call_tool(
@@ -221,6 +221,19 @@ async def stage_running() -> None:
             again = await session.call_tool("add_modifier", {"name": "Cube", "type": "subsurf"})
             check("add_modifier_duplicate_name",
                   is_error(again) and "MODIFIER_EXISTS" in text_of(again), text_of(again)[:160])
+
+            boolean = await session.call_tool(
+                "add_modifier",
+                {"name": "Cube", "type": "boolean",
+                 "params": {"operation": "DIFFERENCE", "solver": "FAST",
+                            "object": "P4_Second"}},
+            )
+            boolean_payload = json.loads(text_of(boolean)) if not is_error(boolean) else {}
+            check("add_modifier_boolean",
+                  boolean_payload.get("applied") is True
+                  and boolean_payload.get("type") == "BOOLEAN"
+                  and boolean_payload.get("params", {}).get("object") == "P4_Second",
+                  text_of(boolean)[:220])
 
             param = await session.call_tool(
                 "set_modifier_param",
@@ -395,6 +408,24 @@ async def stage_running() -> None:
                   and parent_payload.get("parent") == "Cube"
                   and parent_payload.get("world_before") == parent_payload.get("world_after"),
                   text_of(parented)[:200])
+
+            visible = await session.call_tool(
+                "set_visibility", {"names": ["P9_Leaf", "Cube", "P9_Missing"],
+                                   "hide_render": True})
+            visible_payload = json.loads(text_of(visible)) if not is_error(visible) else {}
+            check("set_visibility",
+                  visible_payload.get("count") == 2
+                  and visible_payload.get("not_found") == ["P9_Missing"]
+                  and all(item.get("hide_render") is True
+                          for item in visible_payload.get("objects", [])),
+                  text_of(visible)[:200])
+
+            view = await session.call_tool("set_view", {"preset": "front", "frame_all": True})
+            view_payload = json.loads(text_of(view)) if not is_error(view) else {}
+            check("set_view",
+                  view_payload.get("axis") == "FRONT"
+                  and view_payload.get("frame_all") is True,
+                  text_of(view)[:160])
 
             relative = await session.call_tool(
                 "set_object_transform",

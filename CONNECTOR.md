@@ -50,6 +50,12 @@
 > 加增量、缩放逐轴相乘）。旋转口径统一：`rotation_euler` **是弧度**，要度数用 `rotation_deg`
 > （两者只能给一个），绝对/相对都适用，返回 `rotation_input` 标明 `deg` / `rad`。
 > `0.9.1` 修正：0.9.0 的 relative 曾按度解析，现改为弧度，与绝对对齐。
+>
+> `0.9.2` 起：`add_modifier` 的 `type` 多了 `boolean`（`operation` / `solver` / `object` /
+> `use_self` / `use_hole_tolerant`；只挂修改器不 apply，`FAST` 在 5.3.1 里映射成原生 `FLOAT`）；
+> 新增写工具 `set_visibility`（原生 `hide_viewport` / `hide_render`，不是 `hide_set()`；`name` 或
+> `names` 1–500 条）；新增**只读**工具 `set_view`（front/back/left/right/top/bottom，后台模式报
+> `NO_VIEWPORT`，不改场景、不置脏）。
 
 > venv 的位置注意：它在 `mcp_server\` 下面（`mcp_server\.venv\Scripts\python.exe`），
 > 不在仓库根目录。写 `.\venv\...` 会报「找不到文件」。
@@ -91,7 +97,7 @@
    能看到这份返回，就说明 stdio 握手和工具调用这条路是通的。
 2. **桥接通不通**：打开 Blender，3D 视图按 `N` → 侧栏 **MCP Bridge** → 点「启动桥接」。
    再调一次 `bridge_status`，`connected` 应变成 `true`，`addon.version` 与 `server_info.version`
-   都是当前版本（`0.9.1`）。两边不一致 = 装的不是新版，去 `编辑 > 偏好设置 > 扩展` 核对。
+   都是当前版本（`0.9.2`）。两边不一致 = 装的不是新版，去 `编辑 > 偏好设置 > 扩展` 核对。
 3. **中文不乱码**：让 Agent 建一个中文名物体（例如「顽皮少年」），再 `list_objects` 读回来，
    名字要逐字等于「顽皮少年」。看到 `??`、`��`、`\u` 转义，就是编码没对上——
    检查参数里有没有 `-X utf8`，环境变量里有没有把 `PYTHONIOENCODING` 设成 cp936。

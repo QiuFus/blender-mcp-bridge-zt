@@ -51,7 +51,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.9.1")
+mcp = MCPServer("blender-mcp-bridge", version="0.9.2")
 
 HUMAN_HINT = "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
 HUMAN_MUST_CALL = "get_human_instructions"
@@ -620,6 +620,50 @@ async def set_parent(
 
 
 @mcp.tool()
+async def set_visibility(
+    name: str | None = None,
+    names: list[str] | None = None,
+    hide_viewport: bool | None = None,
+    hide_render: bool | None = None,
+) -> str:
+    """改对象可见性：`hide_viewport`（视口隐藏）/ `hide_render`（渲染隐藏）。
+
+    `name` 与 `names` 二选一；`names` 1–500 条，部分不存在进 `not_found`，全部不存在才报
+    NOT_FOUND。两个可见性至少给一个。改的是原生 `obj.hide_viewport` / `obj.hide_render`，
+    不是绑选择集的 `hide_set()`；返回每个对象的现值。一次调用只压一次 undo。
+    """
+    if name and names:
+        raise ToolError("BAD_REQUEST: name 与 names 只能给一个")
+    if hide_viewport is None and hide_render is None:
+        raise ToolError("BAD_REQUEST: hide_viewport 与 hide_render 至少给一个")
+    await _enter("set_visibility", write=True)
+    payload: dict = {}
+    if names is not None:
+        payload["names"] = list(names)
+    else:
+        payload["name"] = name
+    if hide_viewport is not None:
+        payload["hide_viewport"] = bool(hide_viewport)
+    if hide_render is not None:
+        payload["hide_render"] = bool(hide_render)
+    result = await _call_detailed("set_visibility", payload)
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def set_view(preset: str, frame_all: bool = True) -> str:
+    """把当前 3D 视口切到标准视角（读操作：不改场景、不置脏）。
+
+    preset ∈ front / back / left / right / top / bottom；`frame_all=True` 再取景全部。
+    后台模式（blender -b）没有 3D 视口，报 NO_VIEWPORT。
+    """
+    await _enter("set_view")
+    result = await _call("set_view", {"preset": preset, "frame_all": bool(frame_all)})
+    return _dumps(result)
+
+
+@mcp.tool()
 async def set_material_color(
     name: str,
     color: list[float],
@@ -646,13 +690,16 @@ async def add_modifier(
     params: dict | None = None,
 ) -> str:
     """给对象加修改器：type 取 subsurf（细分）/ mirror（镜像）/ array（阵列）/
-    decimate（减面）/ bevel（倒角）。
+    decimate（减面）/ bevel（倒角）/ boolean（布尔）。
 
     params 里直接用 Blender 原生属性名，只开放常用几个：
       decimate: ratio（0<ratio≤1）、decimate_type（COLLAPSE / PLANAR / UNSUBDIV）
       bevel: width、segments、limit_method（NONE / ANGLE / WEIGHT / VGROUP）、angle_limit（度）
-    5.3.1 的原生枚举里没有 PLANAR（对应 DISSOLVE），传 PLANAR 会映射成 DISSOLVE；
-    limit_method 的 VCOORD 同样映射成 VGROUP。返回的 params 一律是原生值。
+      boolean: operation（DIFFERENCE / UNION / INTERSECT）、solver（EXACT / FAST）、
+               object（操作数对象名，必填且必须是另一个 MESH）、use_self、use_hole_tolerant
+    boolean 只挂修改器、不 apply，保留后续按件改的粒度。5.3.1 的原生枚举里没有 PLANAR
+    （对应 DISSOLVE），传 PLANAR 会映射成 DISSOLVE；limit_method 的 VCOORD 映射成 VGROUP；
+    solver 的 FAST 映射成原生 FLOAT（5.3.1 已无 FAST）。返回的 params 一律是原生值。
     """
     await _enter("add_modifier", write=True)
     payload: dict = {"name": name, "type": type}

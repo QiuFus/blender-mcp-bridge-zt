@@ -24,7 +24,7 @@ TINY_JPEG = base64.b64decode(
 )
 
 
-FAKE_VERSION = "0.9.1"
+FAKE_VERSION = "0.9.2"
 
 
 def scene_state() -> dict:
@@ -148,7 +148,7 @@ OBJECTS = [
 ]
 
 PRIMITIVE_TYPES = ("cube", "sphere", "cylinder", "plane", "cone", "icosphere", "circle")
-MODIFIER_TYPES = ("SUBSURF", "MIRROR", "ARRAY", "DECIMATE", "BEVEL")
+MODIFIER_TYPES = ("SUBSURF", "MIRROR", "ARRAY", "DECIMATE", "BEVEL", "BOOLEAN")
 MODIFIER_KEYS = {
     "SUBSURF": ("levels", "render_levels", "quality", "use_limit_surface"),
     "MIRROR": ("use_axis", "use_bisect_axis", "merge_threshold", "use_clip"),
@@ -156,6 +156,7 @@ MODIFIER_KEYS = {
               "use_constant_offset", "constant_offset_displace"),
     "DECIMATE": ("ratio", "decimate_type"),
     "BEVEL": ("width", "segments", "limit_method", "angle_limit"),
+    "BOOLEAN": ("operation", "solver", "object", "use_self", "use_hole_tolerant"),
 }
 
 
@@ -464,6 +465,69 @@ def parent_result(params: dict) -> dict:
     }}
 
 
+def visibility_result(params: dict) -> dict:
+    if paused():
+        return rejected("set_visibility")
+    name = params.get("name")
+    names = params.get("names")
+    if name and names:
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": "name 与 names 只能给一个"}}
+    if names is not None:
+        if not isinstance(names, list) or not names:
+            return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                            "message": "names 必须是非空数组"}}
+        if len(names) > 500:
+            return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                            "message": f"names 最多 500 条（收到 {len(names)}）"}}
+        targets = list(names)
+    else:
+        targets = [name]
+    hide_viewport = params.get("hide_viewport")
+    hide_render = params.get("hide_render")
+    if hide_viewport is None and hide_render is None:
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": "hide_viewport 与 hide_render 至少给一个"}}
+    changed, missing = [], []
+    for target in targets:
+        obj = find_object(target)
+        if obj is None:
+            missing.append(target)
+            continue
+        if hide_viewport is not None:
+            obj["hide_viewport"] = bool(hide_viewport)
+        if hide_render is not None:
+            obj["hide_render"] = bool(hide_render)
+        changed.append({"name": obj["name"], "hide_viewport": bool(obj["hide_viewport"]),
+                        "hide_render": bool(obj["hide_render"])})
+    if not changed:
+        return {"ok": False, "error": {"code": "NOT_FOUND", "message": "都不存在",
+                                        "not_found": missing}}
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "set_visibility", "ok": True, "applied": True}
+    return {"ok": True, "result": {
+        "objects": changed, "changed": [item["name"] for item in changed],
+        "not_found": missing, "count": len(changed),
+        "applied": True, "rolled_back": False, "atomic": True,
+        "scene": {"changed": False, "before": "aaa", "after": "aaa"},
+    }}
+
+
+def view_result(params: dict) -> dict:
+    preset = str(params.get("preset") or "").lower()
+    axes = {"front": "FRONT", "back": "BACK", "left": "LEFT", "right": "RIGHT",
+            "top": "TOP", "bottom": "BOTTOM"}
+    if preset not in axes:
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": f"preset 不合法：{preset}",
+                                        "received": params.get("preset")}}
+    return {"ok": True, "result": {
+        "preset": preset, "axis": axes[preset],
+        "frame_all": bool(params.get("frame_all", True)),
+        "region": {"width": 640, "height": 480},
+    }}
+
+
 # --frame-bytes 设成大于 0 时，把帧填充到这个体量，用来压 StreamReader 的行上限。
 FRAME_PAYLOAD = TINY_JPEG
 
@@ -635,6 +699,10 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 payload = {"id": request_id, **select_result(params)}
             elif op == "set_parent":
                 payload = {"id": request_id, **parent_result(params)}
+            elif op == "set_visibility":
+                payload = {"id": request_id, **visibility_result(params)}
+            elif op == "set_view":
+                payload = {"id": request_id, **view_result(params)}
             elif op == "set_material_color":
                 payload = {"id": request_id, **material_result(params)}
             elif op == "add_modifier":

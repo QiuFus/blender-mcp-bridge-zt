@@ -120,7 +120,7 @@ async def run(target: str) -> int:
             addon_v = (status.get("addon") or {}).get("addon_version") \
                 or (status.get("addon") or {}).get("version")
             server_v = (status.get("server") or {}).get("version")
-            check("versions_agree", addon_v == server_v and addon_v == "0.9.1",
+            check("versions_agree", addon_v == server_v and addon_v == "0.9.2",
                   f"addon={addon_v} server={server_v}")
 
             listing = json.loads(text_of(await session.call_tool("list_objects", {"limit": 500})))

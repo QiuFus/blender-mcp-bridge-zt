@@ -17,7 +17,7 @@ import bpy
 
 from . import capture, fingerprint, paths, protocol, state
 
-ADDON_VERSION = "0.9.1"
+ADDON_VERSION = "0.9.2"
 
 # ---- dirty 的两本账 -------------------------------------------------------
 # 所有写操作走 bmesh / 属性直赋，**绕过 undo 系统**，所以 `bpy.data.is_dirty` 一直是 False
@@ -386,6 +386,7 @@ MODIFIER_TYPES = {
     "array": "ARRAY",
     "decimate": "DECIMATE",
     "bevel": "BEVEL",
+    "boolean": "BOOLEAN",
 }
 
 # 只开放这几个修改器里真正常用的原生属性名，键名就是 Blender 的 property 名。
@@ -420,19 +421,32 @@ MODIFIER_PARAMS: dict[str, dict[str, str]] = {
         "limit_method": "enum",
         "angle_limit": "angle_deg",
     },
+    "BOOLEAN": {
+        "operation": "enum",
+        "solver": "enum",
+        "object": "object_name",
+        "use_self": "bool",
+        "use_hole_tolerant": "bool",
+    },
 }
 
 # 枚举参数的可选值全部按 Blender 5.3.1 的实测取值写死。
 MODIFIER_ENUMS: dict[str, tuple[str, ...]] = {
     "decimate_type": ("COLLAPSE", "UNSUBDIV", "DISSOLVE"),
     "limit_method": ("NONE", "ANGLE", "WEIGHT", "VGROUP"),
+    "operation": ("DIFFERENCE", "UNION", "INTERSECT"),
+    # 5.3.1 原生 solver 是 FLOAT / EXACT / MANIFOLD，没有 FAST；
+    # 对外按习惯收 EXACT / FAST，FAST 在别名表里映射到原生 FLOAT。
+    "solver": ("EXACT", "FAST"),
 }
 
 # 上游习惯叫法与 5.3.1 原生取值不一致的，在这里做别名映射（对外仍报原生值）。
 # PLANAR 是 4.x 的旧名，5.3.1 的 dissolve 就是它；VCOORD 同理对应现在的 VGROUP。
+# FAST 是 4.x 的习惯名，5.3.1 的 boolean solver 里叫 FLOAT。
 MODIFIER_ENUM_ALIASES: dict[str, dict[str, str]] = {
     "decimate_type": {"PLANAR": "DISSOLVE"},
     "limit_method": {"VCOORD": "VGROUP"},
+    "solver": {"FAST": "FLOAT"},
 }
 
 
@@ -927,7 +941,7 @@ def _resolve_modifier_type(raw: Any) -> str:
     if native not in MODIFIER_PARAMS:
         raise protocol.BridgeError(
             "BAD_REQUEST",
-            f"只支持 {sorted(MODIFIER_PARAMS)}（细分/镜像/阵列/减面/倒角），收到 {raw!r}",
+            f"只支持 {sorted(MODIFIER_PARAMS)}（细分/镜像/阵列/减面/倒角/布尔），收到 {raw!r}",
         )
     return native
 
@@ -944,7 +958,9 @@ def _modifier_params_snapshot(mod) -> dict:
             value = getattr(mod, key)
         except AttributeError:
             continue
-        if kind == "angle_deg":
+        if kind == "object_name":
+            result[key] = value.name if value is not None else None
+        elif kind == "angle_deg":
             result[key] = round(math.degrees(float(value)), 4)
         elif hasattr(value, "__len__") and not isinstance(value, str):
             result[key] = [bool(v) if isinstance(v, bool) else round(float(v), 6) for v in value]
@@ -955,8 +971,27 @@ def _modifier_params_snapshot(mod) -> dict:
     return result
 
 
+def _boolean_operand(owner, raw: Any):
+    """解析并校验 boolean 的操作数；返回 Object。"""
+    if not raw:
+        raise protocol.BridgeError("NOT_FOUND", "boolean 需要 object（操作数对象名）")
+    operand = bpy.data.objects.get(str(raw))
+    if operand is None:
+        raise protocol.BridgeError("NOT_FOUND", f"boolean 的操作数对象不存在：{raw!r}")
+    if operand.type != "MESH":
+        raise protocol.BridgeError(
+            "BAD_REQUEST",
+            f"boolean 操作数 {operand.name} 是 {operand.type}，只有 MESH 能参与布尔",
+        )
+    if operand is owner or operand.name == getattr(owner, "name", None):
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"boolean 操作数不能是主对象自己（{owner.name}）"
+        )
+    return operand
+
+
 def op_add_modifier(params: dict) -> dict:
-    """给对象加一个修改器（细分 / 镜像 / 阵列），可选给一组初始参数。"""
+    """给对象加一个修改器（细分 / 镜像 / 阵列 / 减面 / 倒角 / 布尔），可选给一组初始参数。"""
     obj = _require_object(params, "add_modifier")
     if obj.type != "MESH":
         raise protocol.BridgeError("BAD_REQUEST", f"{obj.name} 是 {obj.type}，只有 MESH 能加这些修改器")
@@ -970,6 +1005,9 @@ def op_add_modifier(params: dict) -> dict:
     initial = params.get("params") or {}
     if not isinstance(initial, dict):
         raise protocol.BridgeError("BAD_REQUEST", "params 必须是对象（键用 Blender 原生属性名）")
+    # boolean 的操作数先校验，确保失败时一个修改器都还没建。
+    if native == "BOOLEAN":
+        _boolean_operand(obj, initial.get("object"))
 
     before_fp = fingerprint.scene_fingerprint()
     mod = None
@@ -978,7 +1016,7 @@ def op_add_modifier(params: dict) -> dict:
         if mod is None:
             raise RuntimeError("modifiers.new 没有返回修改器")
         if initial:
-            _apply_modifier_params(mod, initial)
+            _apply_modifier_params(mod, initial, owner=obj)
         _refresh_view()
     except BaseException as exc:  # noqa: BLE001
         restored = True
@@ -1053,14 +1091,16 @@ def _cast_param(mod_type: str, key: str, kind: str, raw: Any):
     if kind == "enum":
         allowed = MODIFIER_ENUMS[key]
         text = str(raw or "").strip().upper()
-        text = MODIFIER_ENUM_ALIASES.get(key, {}).get(text, text)
-        if text not in allowed:
+        native = MODIFIER_ENUM_ALIASES.get(key, {}).get(text, text)
+        # 别名展开后可能落到原生值（如 FAST→FLOAT、PLANAR→DISSOLVE），
+        # 因此“对外值”或“原生值”有一个在允许表里就算通过；返回一律是原生值。
+        if text not in allowed and native not in allowed:
             raise protocol.BridgeError(
                 "BAD_REQUEST",
                 f"{key} 必须是 {list(allowed)} 之一（收到 {raw!r}）",
                 parameter=key, received=raw,
             )
-        return text
+        return native
     if kind in ("vec3", "vec3bool"):
         if not isinstance(raw, (list, tuple)) or len(raw) != 3:
             raise protocol.BridgeError("BAD_REQUEST", f"{key} 必须是 3 个元素的数组")
@@ -1070,7 +1110,7 @@ def _cast_param(mod_type: str, key: str, kind: str, raw: Any):
     raise protocol.BridgeError("BAD_REQUEST", f"内部错误：未知参数类型 {kind}")
 
 
-def _apply_modifier_params(mod, params: dict) -> dict:
+def _apply_modifier_params(mod, params: dict, owner=None) -> dict:
     """按原生属性名写值；返回旧值，供失败时还原。未知键直接拒绝，不做猜测。"""
     specs = MODIFIER_PARAMS.get(mod.type)
     if specs is None:
@@ -1080,11 +1120,18 @@ def _apply_modifier_params(mod, params: dict) -> dict:
         raise protocol.BridgeError(
             "BAD_REQUEST",
             f"{mod.type} 不支持这些参数：{unknown}；可用：{sorted(specs)}",
-            parameter=unknown[0], received=params[unknown[0]], supported=sorted(specs),
+            parameter=unknown[0], received=params[unknown[0]],
+            supported=sorted(specs),
         )
     before = {}
     for key, raw in params.items():
         kind = specs[key]
+        if kind == "object_name":
+            operand = _boolean_operand(owner, raw)
+            current = getattr(mod, key, None)
+            before[key] = current.name if current is not None else None
+            setattr(mod, key, operand)
+            continue
         value = _cast_param(mod.type, key, kind, raw)
         current = getattr(mod, key)
         before[key] = (
@@ -1115,13 +1162,16 @@ def op_set_modifier_param(params: dict) -> dict:
     before_fp = fingerprint.scene_fingerprint()
     before = {}
     try:
-        before = _apply_modifier_params(mod, raw_params)
+        before = _apply_modifier_params(mod, raw_params, owner=obj)
         _refresh_view()
     except BaseException as exc:  # noqa: BLE001
         restored = True
         for key, value in before.items():
             try:
-                setattr(mod, key, value)
+                if key == "object":
+                    setattr(mod, key, bpy.data.objects.get(value) if value else None)
+                else:
+                    setattr(mod, key, value)
             except Exception:  # noqa: BLE001
                 restored = False
         code = exc.code if isinstance(exc, protocol.BridgeError) else "WRITE_FAILED"
@@ -1536,6 +1586,133 @@ def op_set_parent(params: dict) -> dict:
     }
 
 
+VIEW_PRESETS = {
+    "front": "FRONT",
+    "back": "BACK",
+    "left": "LEFT",
+    "right": "RIGHT",
+    "top": "TOP",
+    "bottom": "BOTTOM",
+}
+
+
+def _read_optional_bool(params: dict, key: str) -> bool | None:
+    if key not in params or params[key] is None:
+        return None
+    value = params[key]
+    if not isinstance(value, bool):
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"{key} 必须是布尔值（收到 {value!r}）",
+            parameter=key, received=value,
+        )
+    return value
+
+
+def op_set_visibility(params: dict) -> dict:
+    """改对象的视口/渲染可见性（原生 hide_viewport / hide_render）。
+
+    `name` 与 `names` 二选一；批量 1–500 条，部分不存在进 `not_found`，全部不存在才报
+    NOT_FOUND。`hide_viewport` / `hide_render` 至少给一个。**不用** `obj.hide_set()`：
+    那个是绑选择集的视口算子，语义不是持久可见性。
+    """
+    name = params.get("name")
+    names = params.get("names")
+    if name and names:
+        raise protocol.BridgeError("BAD_REQUEST", "name 与 names 只能给一个")
+    hide_viewport = _read_optional_bool(params, "hide_viewport")
+    hide_render = _read_optional_bool(params, "hide_render")
+    if hide_viewport is None and hide_render is None:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", "hide_viewport 与 hide_render 至少给一个"
+        )
+
+    if names is not None:
+        targets = _read_name_list(params, "names", MAX_DELETE_BATCH, "set_visibility")
+    else:
+        obj = _require_object(params, "set_visibility")
+        targets = [obj.name]
+
+    before_fp = fingerprint.scene_fingerprint()
+    changed: list[dict] = []
+    not_found: list[str] = []
+    try:
+        for target_name in targets:
+            obj = bpy.data.objects.get(target_name)
+            if obj is None:
+                not_found.append(target_name)
+                continue
+            if hide_viewport is not None:
+                obj.hide_viewport = hide_viewport
+            if hide_render is not None:
+                obj.hide_render = hide_render
+            changed.append({
+                "name": obj.name,
+                "hide_viewport": bool(obj.hide_viewport),
+                "hide_render": bool(obj.hide_render),
+            })
+        _refresh_view()
+    except Exception as exc:  # noqa: BLE001
+        _fail_write(
+            "WRITE_FAILED", f"{type(exc).__name__}: {exc}", before_fp, False,
+            changed=changed, not_found=not_found, count=len(changed),
+        )
+
+    if not changed:
+        raise protocol.BridgeError(
+            "NOT_FOUND", f"这些名字在场景里都不存在：{not_found}",
+            not_found=not_found, count=0,
+        )
+    state.set_last_agent_object(changed[-1]["name"])
+    return {
+        "objects": changed,
+        "changed": [item["name"] for item in changed],
+        "not_found": not_found,
+        "count": len(changed),
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        **_write_epilogue(),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
+
+
+def op_set_view(params: dict) -> dict:
+    """调整当前 3D 视口的标准视角（读操作：不改对象/材质，不置脏）。
+
+    `preset` ∈ front / back / left / right / top / bottom；`frame_all=True` 再取景全部。
+    后台模式（`blender -b`）没有 3D 视口，统一报 NO_VIEWPORT。
+    """
+    preset = str(params.get("preset") or "").strip().lower()
+    axis = VIEW_PRESETS.get(preset)
+    if axis is None:
+        raise protocol.BridgeError(
+            "BAD_REQUEST",
+            f"preset 必须是 {sorted(VIEW_PRESETS)} 之一（收到 {params.get('preset')!r}）",
+            received=params.get("preset"),
+        )
+    frame_all = bool(params.get("frame_all", True))
+    if bpy.app.background:
+        raise protocol.BridgeError(
+            "NO_VIEWPORT", "当前没有 3D 视口：后台模式（blender -b）无法调整视图"
+        )
+    found = capture._find_view3d()
+    if found is None:
+        raise protocol.BridgeError(
+            "NO_VIEWPORT", "当前没有 3D 视口：后台模式（blender -b）无法调整视图"
+        )
+    window, area, region = found
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        bpy.ops.view3d.view_axis(type=axis)
+        if frame_all:
+            bpy.ops.view3d.view_all()
+    return {
+        "preset": preset,
+        "axis": axis,
+        "frame_all": frame_all,
+        "region": {"width": region.width, "height": region.height},
+    }
+
+
 def _undo_push() -> bool:
     try:
         bpy.ops.ed.undo_push(message="blmcp execute_code")
@@ -1883,6 +2060,8 @@ OPS: dict[str, Callable[[dict], Any]] = {
     protocol.OP_RENAME_OBJECT: op_rename_object,
     protocol.OP_SELECT_OBJECTS: op_select_objects,
     protocol.OP_SET_PARENT: op_set_parent,
+    protocol.OP_SET_VISIBILITY: op_set_visibility,
+    protocol.OP_SET_VIEW: op_set_view,
     protocol.OP_SET_MATERIAL_COLOR: op_set_material_color,
     protocol.OP_ADD_MODIFIER: op_add_modifier,
     protocol.OP_SET_MODIFIER_PARAM: op_set_modifier_param,
