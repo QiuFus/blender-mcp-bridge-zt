@@ -582,10 +582,10 @@ if ($Blender) {
     Set-Content -LiteralPath $phase7dLog -Value $output -Encoding utf8
     if ($output -match 'PHASE7D OK') {
         $passed = ([regex]::Matches($output, '"ok": true')).Count
-        Write-Pass "0.9.3 断言全绿（$passed 项：删修改器几何回退 / mute 落盘 / 自由机位与 shading 参数校验和 NO_VIEWPORT）"
+        Write-Pass "0.9.3/0.9.4 断言全绿（$passed 项：删修改器几何回退 / mute 落盘 / 自由机位与 shading 参数校验和 NO_VIEWPORT）"
     }
     else {
-        Write-Fail '0.9.3 断言没过（remove_modifier / mute / 自由机位 / shading 有一项不对）'
+        Write-Fail '0.9.3/0.9.4 断言没过（remove_modifier / mute / 自由机位 / shading 有一项不对）'
         Show-Tail $output 30
     }
 }
@@ -667,18 +667,18 @@ if ($Gui) {
         Write-Skip '跳过：没有可用的 Blender'
     }
 
-    Write-Step '附加 5/5：GUI 0.9.3 验收（自由机位 3/4 脸 + STUDIO/FLAT 视口对比）'
+    Write-Step '附加 5/5：GUI 0.9.4 验收（任意机位轴映射 + 正面 3/4 + STUDIO/FLAT 视口对比）'
     if ($Blender) {
         $gui093Result = Join-Path $Tests '_gui_093_result.json'
         if (Test-Path -LiteralPath $gui093Result) { Remove-Item -LiteralPath $gui093Result -Force }
         $output = Invoke-Capture $Blender @('--factory-startup', '--python', (Join-Path $Tests 'gui_093.py'))
         if ((Test-Path -LiteralPath $gui093Result) -and -not ((Get-Content -LiteralPath $gui093Result -Raw) -match '"failures": \[\s*\]')) {
-            Write-Fail 'GUI 0.9.3 验收失败'
+            Write-Fail 'GUI 0.9.4 验收失败'
             Show-Tail (Get-Content -LiteralPath $gui093Result -Raw) 25
         } elseif ($output -match 'GUI 093 OK') {
-            Write-Pass '自由机位视线与 -45°/18° 一致、FLAT 明显压平面间明暗差；截图 acceptance\0.9.3_view_angle.png / 0.9.3_shading_flat.png'
+            Write-Pass '任意机位 az=0/90/180/-90 落点正确、-45°/18° 视线一致、FLAT 明显压平面间明暗差；截图 acceptance\0.9.4_view_angle.png / 0.9.4_shading_flat.png'
         } else {
-            Write-Fail 'GUI 0.9.3 验收没有产出结果'
+            Write-Fail 'GUI 0.9.4 验收没有产出结果'
             Show-Tail $output 20
         }
     } else {

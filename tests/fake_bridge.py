@@ -24,7 +24,7 @@ TINY_JPEG = base64.b64decode(
 )
 
 
-FAKE_VERSION = "0.9.3"
+FAKE_VERSION = "0.9.4"
 
 
 def scene_state() -> dict:

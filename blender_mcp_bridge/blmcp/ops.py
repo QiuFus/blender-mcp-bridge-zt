@@ -18,7 +18,7 @@ from mathutils import Vector
 
 from . import capture, fingerprint, paths, protocol, state
 
-ADDON_VERSION = "0.9.3"
+ADDON_VERSION = "0.9.4"
 
 # ---- dirty 的两本账 -------------------------------------------------------
 # 所有写操作走 bmesh / 属性直赋，**绕过 undo 系统**，所以 `bpy.data.is_dirty` 一直是 False
@@ -1890,8 +1890,8 @@ def op_set_view(params: dict) -> dict:
     az = math.radians(azimuth)
     el = math.radians(elevation)
     offset = Vector((
-        distance * math.cos(el) * math.cos(az),
         distance * math.cos(el) * math.sin(az),
+        -distance * math.cos(el) * math.cos(az),
         distance * math.sin(el),
     ))
     view_location = target + offset

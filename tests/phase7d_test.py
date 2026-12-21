@@ -1,4 +1,4 @@
-"""阶段 7 批 C（0.9.3）：remove_modifier / mute 开关 / 自由机位 / 视口 shading。
+"""阶段 7 批 C（0.9.3 / 0.9.4）：remove_modifier / mute 开关 / 自由机位 / 视口 shading。
 
     blender -b --factory-startup --python-exit-code 1 --python tests/phase7d_test.py
 

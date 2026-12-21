@@ -1,11 +1,11 @@
-"""0.9.3 GUI 真机验收：自由机位 3/4 脸 + STUDIO/FLAT 视口对比。
+"""0.9.4 GUI 真机验收：任意机位轴映射 + 正面 3/4 + STUDIO/FLAT 视口对比。
 
     blender --factory-startup --python tests/gui_093.py
 
 截图（真 PNG，不是改后缀的 JPEG）：
-  acceptance/0.9.3_view_angle.png
-  acceptance/0.9.3_shading_flat.png
-  acceptance/0.9.3_shading_studio.png（同场景的 STUDIO 对比图）
+  acceptance/0.9.4_view_angle.png
+  acceptance/0.9.4_shading_flat.png
+  acceptance/0.9.4_shading_studio.png（同场景的 STUDIO 对比图）
 """
 
 from __future__ import annotations
@@ -173,12 +173,42 @@ def stage() -> None:
            json.dumps(view, ensure_ascii=False))
     bpy.context.view_layer.update()
     direction = view_direction()
-    expected = Vector((-math.cos(math.radians(18.0)) * math.cos(math.radians(-45.0)),
-                       -math.cos(math.radians(18.0)) * math.sin(math.radians(-45.0)),
+    expected = Vector((-math.cos(math.radians(18.0)) * math.sin(math.radians(-45.0)),
+                       math.cos(math.radians(18.0)) * math.cos(math.radians(-45.0)),
                        -math.sin(math.radians(18.0)))).normalized()
     record("free_view_direction", direction.dot(expected) > 0.999,
            f"direction={tuple(round(v, 5) for v in direction)} "
            f"expected={tuple(round(v, 5) for v in expected)}")
+
+    axes = [
+        (0.0, (0.0, -1.0, 0.0)),
+        (90.0, (1.0, 0.0, 0.0)),
+        (180.0, (0.0, 1.0, 0.0)),
+        (-90.0, (-1.0, 0.0, 0.0)),
+    ]
+    for azimuth, expected_offset in axes:
+        axis_view = ops.op_set_view({
+            "azimuth": azimuth, "elevation": 0.0, "distance": 2.0,
+            "target": [0.0, 0.0, 0.0],
+        })
+        delta = Vector(axis_view["view_location"]) - Vector(axis_view["target"])
+        dominant = max(range(3), key=lambda index: abs(delta[index]))
+        expected_axis = max(range(3), key=lambda index: abs(expected_offset[index]))
+        record(f"axis_az_{int(azimuth)}",
+               abs(delta.length - 2.0) < 1e-5
+               and dominant == expected_axis
+               and abs(delta[dominant] - 2.0 * expected_offset[expected_axis]) < 1e-5
+               and all(abs(delta[index]) < 1e-5 for index in range(3)
+                       if index != dominant),
+               f"view_location={tuple(round(v, 5) for v in axis_view['view_location'])} "
+               f"target={tuple(axis_view['target'])} delta={tuple(round(v, 5) for v in delta)}")
+
+    final_view = ops.op_set_view({
+        "azimuth": -45.0, "elevation": 18.0, "distance": 1.7, "target": "Head",
+    })
+    record("final_view_restored", final_view.get("mode") == "free"
+           and final_view.get("target_name") == "Head",
+           json.dumps(final_view, ensure_ascii=False)[:200])
 
     studio = ops.op_set_viewport_shading({
         "light": "STUDIO", "color_type": "MATERIAL",
@@ -187,8 +217,8 @@ def stage() -> None:
     })
     record("shading_studio_after", studio.get("after", {}).get("light") == "STUDIO",
            json.dumps(studio, ensure_ascii=False)[:240])
-    save_snapshot_png("0.9.3_view_angle")
-    save_snapshot_png("0.9.3_shading_studio")
+    save_snapshot_png("0.9.4_view_angle")
+    save_snapshot_png("0.9.4_shading_studio")
 
     flat = ops.op_set_viewport_shading({
         "light": "FLAT", "color_type": "MATERIAL",
@@ -198,10 +228,10 @@ def stage() -> None:
     record("shading_flat_after", flat.get("after", {}).get("light") == "FLAT"
            and flat.get("after", {}).get("show_cavity") is False,
            json.dumps(flat, ensure_ascii=False)[:240])
-    save_snapshot_png("0.9.3_shading_flat")
+    save_snapshot_png("0.9.4_shading_flat")
 
-    mean_s, std_s, n_s = luminance_stats(ACCEPTANCE / "0.9.3_shading_studio.png")
-    mean_f, std_f, n_f = luminance_stats(ACCEPTANCE / "0.9.3_shading_flat.png")
+    mean_s, std_s, n_s = luminance_stats(ACCEPTANCE / "0.9.4_shading_studio.png")
+    mean_f, std_f, n_f = luminance_stats(ACCEPTANCE / "0.9.4_shading_flat.png")
     record("flat_reduces_face_contrast", std_f < std_s,
            f"studio std={std_s:.4f} (mean={mean_s:.4f}, n={n_s}) / "
            f"flat std={std_f:.4f} (mean={mean_f:.4f}, n={n_f})")

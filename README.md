@@ -25,7 +25,7 @@
 安装前请按上表理解兼容性：本仓库在 5.3.1 上验证，4.2 上若报错欢迎带 traceback 提 issue。
 
 **如何确认版本**：以 `bridge_status` 为准 —— 它一次返回插件侧 `addon.version` 与服务侧
-`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.9.3**。
+`server_info.version`，是唯一能同时看见两端的地方，两边应一致，当前为 **0.9.4**。
 也可以直接在 Blender 的 `编辑 > 偏好设置 > 扩展` 里看 **Blender MCP Bridge** 条目上的版本号，
 但那只能代表插件侧。
 
@@ -68,7 +68,7 @@ MCP Server（stdio 对接 Agent；本地 HTTP 8766 把帧转成 SSE）
 ```powershell
 # 在仓库根目录
 & "<Blender 安装目录>\blender.exe" --command extension build --source-dir blender_mcp_bridge
-     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.9.3.zip
+     & "<Blender 安装目录>\blender.exe" --command extension install-file -r user_default .\blender_mcp_bridge-0.9.4.zip
 ```
 
 装好后在 Blender 里：`编辑 > 偏好设置 > 扩展` 确认 **Blender MCP Bridge** 已启用；
@@ -282,10 +282,10 @@ python -m venv .venv
   {
     "filepath": "…\\低多边形树_九种_v1.blend", "filepath_matches": true,
     "object_count": 31, "objects": ["…"], "objects_truncated": false,
-    "dirty": false, "dirty_source": "none", "addon_version": "0.9.3", "blender_version": "5.3.1",
+    "dirty": false, "dirty_source": "none", "addon_version": "0.9.4", "blender_version": "5.3.1",
     "pump": {"timer_registered": true, "timer_interval": 0.02, "server_running": true},
     "self_check": {"ok": true, "filepath_matches": true, "objects_readable": 31,
-                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.9.3"}
+                   "scenes_readable": 1, "timer_registered": true, "addon_version": "0.9.4"}
   }
   ```
 
@@ -421,7 +421,7 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 或 `BLMCP_NODE` 指到一个不存在的文件时，第 18 步直接 **FAIL**、整体返回 1，**不会悄悄回退 PATH**
 （静默回退会把打错的路径当成能用，比直接跳过更坑）。
 
-`-Gui` 的五条：抓帧推流、写链路、GUI dirty 闸、0.9.2 验收、0.9.3 验收。写链路那条**不手动推主线程队列**，让 Blender 自己的
+`-Gui` 的五条：抓帧推流、写链路、GUI dirty 闸、0.9.2 验收、0.9.4 验收。写链路那条**不手动推主线程队列**，让 Blender 自己的
 `bpy.app.timers` 真的跑起来——和装到用户机器上的路径完全一致（后台模式的冒烟、以及 GUI dirty 闸那条都是手动 pump 的，覆盖不到 timers 这一层）。
 
 `check.ps1` 依次校验 23 步：manifest+五处版本一致、代码可编译、Blender 后台协议冒烟（只读链路 +
@@ -429,7 +429,7 @@ HUMAN_INTERRUPT: {"code":"HUMAN_INTERRUPT","mode":"write","tool":"set_object_tra
 不需要 Blender，16 项断言）、大帧回归（用 `BridgeClient` 收一帧 > 64 KiB 的图，防止 asyncio
 行上限把读循环打死）、宿主页面 SSE 结构、相位馈值、中文名 stdio 往返（cp936 环境下横幅必须报 UTF-8）、
 建模工具协议与错误分支、`open_blender` 复用与端口占用、写文件白名单与宿主页面端口冲突、
-补充指令送达与写操作硬闸（16 项断言）、读也挡一拍与收件箱落盘（22 项断言）、装载已有 `.blend`（白名单 / dirty 闸 / 证据字段 / 暂停与待读拦截）、dirty 闸真机用例（`blender -b`，靠自记账验 `force=False` 拦截与 `force=True` 覆盖）、批 C 0.9.2/0.9.3 断言（boolean / 可见性 / 标准视角；删修改器 / mute 开关 / 自由机位 / 视口 shading）、**宿主页面脚本能跑**
+补充指令送达与写操作硬闸（16 项断言）、读也挡一拍与收件箱落盘（22 项断言）、装载已有 `.blend`（白名单 / dirty 闸 / 证据字段 / 暂停与待读拦截）、dirty 闸真机用例（`blender -b`，靠自记账验 `force=False` 拦截与 `force=True` 覆盖）、批 C 0.9.2–0.9.4 断言（boolean / 可见性 / 标准视角；删修改器 / mute 开关 / 自由机位 / 视口 shading）、**宿主页面脚本能跑**
 （`node --check` + `vm` 里用最小 DOM 桩真执行：EventSource 构造、三个回调、发送按钮 onclick、
 2 秒 tick、`onopen` 之后 SSE 药丸变成"已连接"。node 按上面四条顺序解析，没有就 SKIP 不算失败）。
 全部通过才返回 0。
