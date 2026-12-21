@@ -384,3 +384,35 @@ GUI 用例，否则又是「每个部件单独能跑」的假安全。`gui_write
 - `check.ps1` 第 22 步跑 `tests/phase7c_test.py`（真 `blender -b`，22 项断言，判据
   `PHASE7C OK`）；`-Gui` 附加第 4 条跑 `tests/gui_092.py`（六个 preset + front 视线断言 +
   两张截图），判据 `GUI 092 OK`。
+
+## 批 C 第二小批（0.9.3）实测
+
+- **删修改器会立刻回几何**：cube（8 顶点 / 6 面）+ 刀体 boolean DIFFERENCE 求值后 12 顶点 /
+  12 面；`remove_modifier` 后 `obj.modifiers` 为空，求值面数回到 8 / 6。一次调用只压一次 undo
+  （`undo_pushed=True`），不 apply、不 join。
+- **mute 是原生开关**：`set_modifier_param` 的 `show_viewport=False` / `show_render=False`
+  直接写 `Modifier.show_*`，不是把刀体挪走。关掉视口求值后，求值网格回到未布尔的 8 / 6；
+  这两个键对任意修改器有效，但不进各类型的 `MODIFIER_PARAMS` 白名单，传非 bool 仍是 `BAD_REQUEST`。
+- **自由机位是度、不是弧度**：`azimuth=0` 朝 -Y；从 +Z 俯视逆时针为正；`elevation=0` 水平，
+  正值抬高俯视、负值压低仰视；`distance` 是视点到目标的米数。定位公式：
+  `offset=(d·cos(el)·cos(az), d·cos(el)·sin(az), d·sin(el))`，
+  `view_location=target+offset`，`view_rotation=(target-view_location).to_track_quat('-Z','Y')`，
+  `view_distance=d`。`preset` 与自由参数同给是 `BAD_REQUEST`；自由模式忽略 `frame_all`。
+  `target` 缺省取场景全部 MESH 的世界包围盒中心（包含隐藏对象），对象名取该对象包围盒中心，
+  `[x,y,z]` 直接用；空场景没有 MESH 时报 `BAD_REQUEST`。
+- **自由机位后的视线断言**：和 0.9.2 的 preset 一样，`region.data.view_rotation` 立即更新，
+  `view_matrix` 要等重绘。`azimuth=-45 / elevation=18` 实测视线
+  `(-0.6725, 0.6725, -0.30902)`，与公式点积 1.0；GUI 抓图 `acceptance\0.9.3_view_angle.png`
+  同时看得见正脸（眼睛/鼻子）和右侧轮廓/耳朵，是正面 3/4。
+- **视口 shading 的 5.3.1 枚举**：`light = STUDIO / MATCAP / FLAT`；
+  `color_type = MATERIAL / OBJECT / RANDOM / VERTEX / TEXTURE / SINGLE`；
+  `show_cavity` / `show_shadows` / `show_specular_highlight` 都是 `View3DShading` 原生属性。
+  只改 `area.spaces.active.shading`，不碰材质、不置脏、不进 `WRITE_OPS`；`-b` 报 `NO_VIEWPORT`。
+- **STUDIO 与 FLAT 的实测差异**：同一个低多边形头 + 同一机位，STUDIO 下面间明暗差明显；
+  切 FLAT 后每面均匀本色，中心 40% 区域（亮度 >0.3）的亮度标准差从 **0.0594 降到 0.0145**。
+  截图 `acceptance\0.9.3_shading_studio.png`（对比）与 `acceptance\0.9.3_shading_flat.png`。
+  边界：本工具只改视口显示；材质 roughness / specular 本轮不做（Solid 不渲染材质高光）；
+  最终静帧渲染归 N12 / N13（0.10.0）。
+- `check.ps1` 第 23 步跑 `tests/phase7d_test.py`（真 `blender -b`，27 项断言，判据
+  `PHASE7D OK`）；`-Gui` 附加第 5 条跑 `tests/gui_093.py`（自由机位视线 + STUDIO/FLAT 对比 +
+  三张真 PNG），判据 `GUI 093 OK`。`gui_093.py` 用 `os._exit` 收尾，避免 GUI 关闭时弹保存框。

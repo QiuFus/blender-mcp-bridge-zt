@@ -14,10 +14,11 @@ import time
 from typing import Any, Callable
 
 import bpy
+from mathutils import Vector
 
 from . import capture, fingerprint, paths, protocol, state
 
-ADDON_VERSION = "0.9.2"
+ADDON_VERSION = "0.9.3"
 
 # ---- dirty 的两本账 -------------------------------------------------------
 # 所有写操作走 bmesh / 属性直赋，**绕过 undo 系统**，所以 `bpy.data.is_dirty` 一直是 False
@@ -1111,20 +1112,32 @@ def _cast_param(mod_type: str, key: str, kind: str, raw: Any):
 
 
 def _apply_modifier_params(mod, params: dict, owner=None) -> dict:
-    """按原生属性名写值；返回旧值，供失败时还原。未知键直接拒绝，不做猜测。"""
-    specs = MODIFIER_PARAMS.get(mod.type)
-    if specs is None:
-        raise protocol.BridgeError("BAD_REQUEST", f"{mod.type} 不支持参数设置")
-    unknown = [key for key in params if key not in specs]
+    """按原生属性名写值；返回旧值，供失败时还原。未知键直接拒绝，不做猜测。
+
+    `show_viewport` / `show_render` 是所有修改器都有的原生开关，不在各类型的
+    `MODIFIER_PARAMS` 里登记，这里单独拦截并做 bool 校验。
+    """
+    specs = MODIFIER_PARAMS.get(mod.type, {})
+    toggles = ("show_viewport", "show_render")
+    unknown = [key for key in params if key not in specs and key not in toggles]
     if unknown:
         raise protocol.BridgeError(
             "BAD_REQUEST",
-            f"{mod.type} 不支持这些参数：{unknown}；可用：{sorted(specs)}",
+            f"{mod.type} 不支持这些参数：{unknown}；可用：{sorted(specs) + list(toggles)}",
             parameter=unknown[0], received=params[unknown[0]],
-            supported=sorted(specs),
+            supported=sorted(specs) + list(toggles),
         )
     before = {}
     for key, raw in params.items():
+        if key in toggles:
+            if not isinstance(raw, bool):
+                raise protocol.BridgeError(
+                    "BAD_REQUEST", f"{key} 必须是布尔值（收到 {raw!r}）",
+                    parameter=key, received=raw,
+                )
+            before[key] = bool(getattr(mod, key))
+            setattr(mod, key, raw)
+            continue
         kind = specs[key]
         if kind == "object_name":
             operand = _boolean_operand(owner, raw)
@@ -1189,6 +1202,8 @@ def op_set_modifier_param(params: dict) -> dict:
         "atomic": True,
         "before": before,
         "after": _modifier_params_snapshot(mod),
+        "show_viewport": bool(mod.show_viewport),
+        "show_render": bool(mod.show_render),
         **_write_epilogue(),
         "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
     }
@@ -1199,12 +1214,59 @@ def _modifiers_snapshot(obj) -> list[dict]:
     result = []
     for mod in obj.modifiers:
         item = {"name": mod.name, "type": mod.type,
-                "show_viewport": bool(mod.show_viewport)}
+                "show_viewport": bool(mod.show_viewport),
+                "show_render": bool(mod.show_render)}
         node_group = getattr(mod, "node_group", None)
         if node_group is not None:
             item["node_group"] = node_group.name
         result.append(item)
     return result
+
+
+def op_remove_modifier(params: dict) -> dict:
+    """删掉对象上的一个修改器；不做 apply，也不替调用方排序。
+
+    主对象或修改器名不存在都报 NOT_FOUND；修改器名不存在时 extra 回显现有名字列表。
+    删除成功走 `_write_epilogue()`（一次 undo + 置脏），返回剩余修改器快照。
+    """
+    obj = _require_object(params, "remove_modifier")
+    modifier_name = params.get("modifier")
+    if not modifier_name:
+        raise protocol.BridgeError("BAD_REQUEST", "remove_modifier 需要 modifier（修改器名）")
+    mod = next((item for item in obj.modifiers if item.name == modifier_name), None)
+    if mod is None:
+        existing = [item.name for item in obj.modifiers]
+        raise protocol.BridgeError(
+            "NOT_FOUND",
+            f"{obj.name} 上没有名为 {modifier_name} 的修改器（现有：{existing}）",
+            modifiers=existing,
+        )
+
+    mod_type = mod.type
+    before_fp = fingerprint.scene_fingerprint()
+    try:
+        obj.modifiers.remove(mod)
+        _refresh_view()
+    except Exception as exc:  # noqa: BLE001
+        _fail_write(
+            "WRITE_FAILED", f"{type(exc).__name__}: {exc}", before_fp, False,
+            object=obj.name, modifier=modifier_name,
+        )
+
+    state.set_last_agent_object(obj.name)
+    remaining = _modifiers_snapshot(obj)
+    return {
+        "object": obj.name,
+        "modifier": modifier_name,
+        "type": mod_type,
+        "remaining": remaining,
+        "remaining_count": len(remaining),
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        **_write_epilogue(),
+        "scene": fingerprint.diff(before_fp, fingerprint.scene_fingerprint()),
+    }
 
 
 def _select_only(obj) -> None:
@@ -1676,21 +1738,145 @@ def op_set_visibility(params: dict) -> dict:
     }
 
 
-def op_set_view(params: dict) -> dict:
-    """调整当前 3D 视口的标准视角（读操作：不改对象/材质，不置脏）。
+VIEW_SHADING_ENUMS = {
+    "light": ("STUDIO", "MATCAP", "FLAT"),
+    "color_type": ("MATERIAL", "OBJECT", "RANDOM", "VERTEX", "TEXTURE", "SINGLE"),
+}
 
-    `preset` ∈ front / back / left / right / top / bottom；`frame_all=True` 再取景全部。
-    后台模式（`blender -b`）没有 3D 视口，统一报 NO_VIEWPORT。
+
+def _bbox_center(objects) -> Vector:
+    """返回一组对象世界坐标包围盒的中心；没有可用对象时报 BAD_REQUEST。"""
+    points = []
+    for obj in objects:
+        corners = getattr(obj, "bound_box", None)
+        if not corners:
+            continue
+        for corner in corners:
+            points.append(obj.matrix_world @ Vector(corner))
+    if not points:
+        raise protocol.BridgeError("BAD_REQUEST", "场景里没有可用的 MESH 包围盒")
+    low = Vector((min(p.x for p in points), min(p.y for p in points), min(p.z for p in points)))
+    high = Vector((max(p.x for p in points), max(p.y for p in points), max(p.z for p in points)))
+    return (low + high) * 0.5
+
+
+def _free_view_target(raw) -> tuple[Vector, str | None]:
+    """解析 target：None=全场景 MESH，字符串=对象，三元素数组=直接坐标。"""
+    if raw is None:
+        meshes = [obj for obj in bpy.context.scene.objects if obj.type == "MESH"]
+        if not meshes:
+            raise protocol.BridgeError("BAD_REQUEST", "target 缺省时需要场景里有 MESH 对象")
+        return _bbox_center(meshes), None
+    if isinstance(raw, str):
+        obj = bpy.data.objects.get(raw)
+        if obj is None:
+            raise protocol.BridgeError("NOT_FOUND", f"target 对象不存在：{raw!r}")
+        return _bbox_center([obj]), obj.name
+    if isinstance(raw, (list, tuple)):
+        if len(raw) != 3:
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"target 坐标必须是 3 个数字（收到 {raw!r}）",
+                received=raw,
+            )
+        try:
+            values = [float(v) for v in raw]
+        except (TypeError, ValueError) as exc:
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"target 坐标必须是 3 个数字（收到 {raw!r}）",
+                received=raw,
+            ) from exc
+        if not all(math.isfinite(v) for v in values):
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"target 坐标不能含 NaN/Inf（收到 {raw!r}）",
+                received=raw,
+            )
+        return Vector(values), None
+    raise protocol.BridgeError(
+        "BAD_REQUEST", f"target 只能是对象名或 [x, y, z]（收到 {raw!r}）",
+        received=raw,
+    )
+
+
+def op_set_view(params: dict) -> dict:
+    """调整当前 3D 视口：标准 preset，或任意球面机位（读操作，不置脏）。
+
+    角度约定（自由机位）：
+      `azimuth=0` 朝 -Y（角色正面）；绕 Z 轴、从 +Z 俯视逆时针为正。
+      `elevation=0` 水平视线；正值抬高俯视，负值压低仰视。
+    `target` 缺省 = 场景全部 MESH 的包围盒中心；字符串取该对象世界包围盒中心；
+    三元素数组直接用。`preset` 与自由机位参数（azimuth/elevation/distance/target）互斥。
+    自由机位要求 azimuth / elevation / distance 三个都给；`frame_all` 只在 preset 模式生效。
+    后台模式（`blender -b`）没有 3D 视口，统一报 NO_VIEWPORT。不建临时相机。
     """
-    preset = str(params.get("preset") or "").strip().lower()
-    axis = VIEW_PRESETS.get(preset)
-    if axis is None:
+    preset_raw = params.get("preset")
+    preset = str(preset_raw or "").strip().lower()
+    free_keys = ("azimuth", "elevation", "distance", "target")
+    free_given = [key for key in free_keys if params.get(key) is not None]
+    if preset_raw and free_given:
         raise protocol.BridgeError(
             "BAD_REQUEST",
-            f"preset 必须是 {sorted(VIEW_PRESETS)} 之一（收到 {params.get('preset')!r}）",
-            received=params.get("preset"),
+            f"preset 与自由机位参数互斥；同时收到 preset={preset_raw!r} 和 {free_given}",
         )
-    frame_all = bool(params.get("frame_all", True))
+
+    if preset_raw:
+        axis = VIEW_PRESETS.get(preset)
+        if axis is None:
+            raise protocol.BridgeError(
+                "BAD_REQUEST",
+                f"preset 必须是 {sorted(VIEW_PRESETS)} 之一（收到 {preset_raw!r}）",
+                received=preset_raw,
+            )
+        frame_all = bool(params.get("frame_all", True))
+        if bpy.app.background:
+            raise protocol.BridgeError(
+                "NO_VIEWPORT", "当前没有 3D 视口：后台模式（blender -b）无法调整视图"
+            )
+        found = capture._find_view3d()
+        if found is None:
+            raise protocol.BridgeError(
+                "NO_VIEWPORT", "当前没有 3D 视口：后台模式（blender -b）无法调整视图"
+            )
+        window, area, region = found
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            bpy.ops.view3d.view_axis(type=axis)
+            if frame_all:
+                bpy.ops.view3d.view_all()
+        return {
+            "mode": "preset",
+            "preset": preset,
+            "axis": axis,
+            "frame_all": frame_all,
+            "region": {"width": region.width, "height": region.height},
+        }
+
+    if not free_given:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", "需要 preset，或 azimuth / elevation / distance 自由机位参数"
+        )
+    missing = [key for key in ("azimuth", "elevation", "distance")
+               if params.get(key) is None]
+    if missing:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"自由机位需要这些参数：{missing}",
+            missing=missing,
+        )
+    try:
+        azimuth = float(params["azimuth"])
+        elevation = float(params["elevation"])
+        distance = float(params["distance"])
+    except (TypeError, ValueError) as exc:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", "azimuth / elevation / distance 必须是数字"
+        ) from exc
+    if not all(math.isfinite(v) for v in (azimuth, elevation, distance)):
+        raise protocol.BridgeError("BAD_REQUEST", "角度与距离不能是 NaN/Inf")
+    if distance <= 0:
+        raise protocol.BridgeError(
+            "BAD_REQUEST", f"distance 必须 > 0（收到 {distance!r}）",
+            received=params["distance"],
+        )
+    target, target_name = _free_view_target(params.get("target"))
+
     if bpy.app.background:
         raise protocol.BridgeError(
             "NO_VIEWPORT", "当前没有 3D 视口：后台模式（blender -b）无法调整视图"
@@ -1700,16 +1886,96 @@ def op_set_view(params: dict) -> dict:
         raise protocol.BridgeError(
             "NO_VIEWPORT", "当前没有 3D 视口：后台模式（blender -b）无法调整视图"
         )
-    window, area, region = found
-    with bpy.context.temp_override(window=window, area=area, region=region):
-        bpy.ops.view3d.view_axis(type=axis)
-        if frame_all:
-            bpy.ops.view3d.view_all()
+    _window, _area, region = found
+    az = math.radians(azimuth)
+    el = math.radians(elevation)
+    offset = Vector((
+        distance * math.cos(el) * math.cos(az),
+        distance * math.cos(el) * math.sin(az),
+        distance * math.sin(el),
+    ))
+    view_location = target + offset
+    region_3d = region.data
+    region_3d.view_location = view_location
+    region_3d.view_rotation = (target - view_location).to_track_quat("-Z", "Y")
+    region_3d.view_distance = distance
     return {
-        "preset": preset,
-        "axis": axis,
-        "frame_all": frame_all,
+        "mode": "free",
+        "azimuth": azimuth,
+        "elevation": elevation,
+        "distance": distance,
+        "target": [round(v, 6) for v in target],
+        "target_name": target_name,
+        "view_location": [round(v, 6) for v in view_location],
+        "view_distance": distance,
+        "frame_all": False,
         "region": {"width": region.width, "height": region.height},
+    }
+
+
+def op_set_viewport_shading(params: dict) -> dict:
+    """改当前 3D 视口的显示 shading（读操作：不改对象/材质，不置脏）。
+
+    `light` ∈ STUDIO / MATCAP / FLAT；`color_type` ∈ MATERIAL / OBJECT / RANDOM / VERTEX /
+    TEXTURE / SINGLE；`show_cavity` / `show_shadows` / `show_specular_highlight` 为 bool。
+    至少给一个。只改视口显示：材质 roughness / specular 与最终静帧渲染不归本工具
+    （Solid 模式不渲染材质高光）；后台模式统一报 NO_VIEWPORT。
+    """
+    keys = ("light", "color_type", "show_cavity", "show_shadows", "show_specular_highlight")
+    given = [key for key in keys if params.get(key) is not None]
+    if not given:
+        raise protocol.BridgeError("BAD_REQUEST", "至少要给一个视口 shading 参数")
+
+    normalized = {}
+    for key in ("light", "color_type"):
+        raw = params.get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip().upper()
+        allowed = VIEW_SHADING_ENUMS[key]
+        if text not in allowed:
+            raise protocol.BridgeError(
+                "BAD_REQUEST",
+                f"{key} 必须是 {list(allowed)} 之一（收到 {raw!r}）",
+                parameter=key, received=raw,
+            )
+        normalized[key] = text
+    for key in ("show_cavity", "show_shadows", "show_specular_highlight"):
+        raw = params.get(key)
+        if raw is None:
+            continue
+        if not isinstance(raw, bool):
+            raise protocol.BridgeError(
+                "BAD_REQUEST", f"{key} 必须是布尔值（收到 {raw!r}）",
+                parameter=key, received=raw,
+            )
+        normalized[key] = raw
+
+    if bpy.app.background:
+        raise protocol.BridgeError(
+            "NO_VIEWPORT", "当前没有 3D 视口：后台模式（blender -b）无法调整视口显示"
+        )
+    found = capture._find_view3d()
+    if found is None:
+        raise protocol.BridgeError(
+            "NO_VIEWPORT", "当前没有 3D 视口：后台模式（blender -b）无法调整视口显示"
+        )
+    _window, area, _region = found
+    shading = area.spaces.active.shading
+    if shading is None:
+        raise protocol.BridgeError("NO_VIEWPORT", "当前 3D 视口没有 shading 设置")
+    before = {key: getattr(shading, key) for key in keys}
+    for key, value in normalized.items():
+        setattr(shading, key, value)
+    after = {key: getattr(shading, key) for key in keys}
+    return {
+        "before": before,
+        "after": after,
+        "changed": sorted(normalized),
+        "applied": True,
+        "rolled_back": False,
+        "atomic": True,
+        "region": {"width": area.width, "height": area.height},
     }
 
 
@@ -2065,6 +2331,8 @@ OPS: dict[str, Callable[[dict], Any]] = {
     protocol.OP_SET_MATERIAL_COLOR: op_set_material_color,
     protocol.OP_ADD_MODIFIER: op_add_modifier,
     protocol.OP_SET_MODIFIER_PARAM: op_set_modifier_param,
+    protocol.OP_REMOVE_MODIFIER: op_remove_modifier,
+    protocol.OP_SET_VIEWPORT_SHADING: op_set_viewport_shading,
     protocol.OP_SET_SHADING: op_set_shading,
     protocol.OP_SAVE_BLEND: op_save_blend,
     protocol.OP_EXPORT_GLB: op_export_glb,

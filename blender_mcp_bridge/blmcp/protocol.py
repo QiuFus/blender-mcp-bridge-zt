@@ -35,6 +35,8 @@ OP_SELECT_OBJECTS = "select_objects"
 OP_SET_PARENT = "set_parent"
 OP_SET_VISIBILITY = "set_visibility"
 OP_SET_VIEW = "set_view"
+OP_REMOVE_MODIFIER = "remove_modifier"
+OP_SET_VIEWPORT_SHADING = "set_viewport_shading"
 OP_SUBSCRIBE = "subscribe"
 OP_UNSUBSCRIBE = "unsubscribe"
 
@@ -48,6 +50,7 @@ WRITE_OPS = frozenset(
         OP_SET_MATERIAL_COLOR,
         OP_ADD_MODIFIER,
         OP_SET_MODIFIER_PARAM,
+        OP_REMOVE_MODIFIER,
         OP_SET_SHADING,
         OP_SAVE_BLEND,
         OP_EXPORT_GLB,

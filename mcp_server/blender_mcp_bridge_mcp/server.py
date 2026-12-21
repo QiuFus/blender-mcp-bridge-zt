@@ -51,7 +51,7 @@ BRIDGE = BridgeClient(CONFIG.host, CONFIG.bridge_port, request_timeout=CONFIG.re
 HOST_WEB = HostWeb(CONFIG.web_port)
 GATE = PauseGate()
 
-mcp = MCPServer("blender-mcp-bridge", version="0.9.2")
+mcp = MCPServer("blender-mcp-bridge", version="0.9.3")
 
 HUMAN_HINT = "用户在你运行期间改了要求，立刻取走并按它调整，不要继续原计划"
 HUMAN_MUST_CALL = "get_human_instructions"
@@ -652,14 +652,57 @@ async def set_visibility(
 
 
 @mcp.tool()
-async def set_view(preset: str, frame_all: bool = True) -> str:
-    """把当前 3D 视口切到标准视角（读操作：不改场景、不置脏）。
+async def set_view(
+    preset: str | None = None,
+    frame_all: bool = True,
+    azimuth: float | None = None,
+    elevation: float | None = None,
+    distance: float | None = None,
+    target: str | list[float] | None = None,
+) -> str:
+    """调整当前 3D 视口：标准 preset，或任意球面机位（读操作，不改场景、不置脏）。
 
     preset ∈ front / back / left / right / top / bottom；`frame_all=True` 再取景全部。
-    后台模式（blender -b）没有 3D 视口，报 NO_VIEWPORT。
+    自由机位：`azimuth` 度、绕 Z 轴；`elevation` 度、仰角；`distance` > 0；`target` 为对象名
+    或 [x, y, z]。角度约定：**azimuth=0 朝 -Y（角色正面）；绕 Z 轴、从 +Z 俯视逆时针为正；
+    elevation=0 水平视线，正值抬高俯视，负值压低仰视**。target 缺省取场景全部 MESH 的
+    包围盒中心。preset 与自由机位参数互斥；自由机位要 az/el/distance 三个都给，
+    `frame_all` 只在 preset 模式生效。后台模式报 NO_VIEWPORT；不建临时相机。
     """
+    payload: dict = {"frame_all": bool(frame_all)}
+    if preset is not None:
+        payload["preset"] = preset
+    for key, value in (("azimuth", azimuth), ("elevation", elevation),
+                       ("distance", distance), ("target", target)):
+        if value is not None:
+            payload[key] = value
     await _enter("set_view")
-    result = await _call("set_view", {"preset": preset, "frame_all": bool(frame_all)})
+    result = await _call("set_view", payload)
+    return _dumps(result)
+
+
+@mcp.tool()
+async def set_viewport_shading(
+    light: str | None = None,
+    color_type: str | None = None,
+    show_cavity: bool | None = None,
+    show_shadows: bool | None = None,
+    show_specular_highlight: bool | None = None,
+) -> str:
+    """改当前 3D 视口的显示 shading（读操作，不改对象/材质、不置脏）。
+
+    light ∈ STUDIO / MATCAP / FLAT；color_type ∈ MATERIAL / OBJECT / RANDOM / VERTEX /
+    TEXTURE / SINGLE；三个 show_* 为 bool。至少给一个。只改视口显示，材质 roughness /
+    specular 与最终静帧渲染不归本工具；后台模式报 NO_VIEWPORT。
+    """
+    payload: dict = {}
+    for key, value in (("light", light), ("color_type", color_type),
+                       ("show_cavity", show_cavity), ("show_shadows", show_shadows),
+                       ("show_specular_highlight", show_specular_highlight)):
+        if value is not None:
+            payload[key] = value
+    await _enter("set_viewport_shading")
+    result = await _call("set_viewport_shading", payload)
     return _dumps(result)
 
 
@@ -714,10 +757,29 @@ async def add_modifier(
 
 @mcp.tool()
 async def set_modifier_param(name: str, modifier: str, params: dict) -> str:
-    """改修改器参数，键名用 Blender 原生名；不认识的键会报 BAD_REQUEST 并列出可用的。"""
+    """改修改器参数，键名用 Blender 原生名；不认识的键会报 BAD_REQUEST 并列出可用的。
+
+    任意类型修改器都接受两个原生开关：`show_viewport` / `show_render`（bool），
+    用来停用修改器（比如把布尔刀 mute 掉，不必再挪刀体）。不做上移/下移排序，也不 apply。
+    """
     await _enter("set_modifier_param", write=True)
     result = await _call_detailed(
         "set_modifier_param", {"name": name, "modifier": modifier, "params": params}
+    )
+    GATE.clear_sync_requirement()
+    return _dumps(result)
+
+
+@mcp.tool()
+async def remove_modifier(name: str, modifier: str) -> str:
+    """删掉对象上的一个修改器；主对象或修改器名不存在都报 NOT_FOUND。
+
+    修改器名不存在时返回 extra 的现有修改器列表。删除成功一次 undo + 置脏，
+    返回被删修改器的名字/类型与剩余修改器快照。不做 apply，也不做排序。
+    """
+    await _enter("remove_modifier", write=True)
+    result = await _call_detailed(
+        "remove_modifier", {"name": name, "modifier": modifier}
     )
     GATE.clear_sync_requirement()
     return _dumps(result)

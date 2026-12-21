@@ -117,7 +117,8 @@ async def stage_running() -> None:
             expected = {"open_blender", "create_primitive", "delete_object",
                         "set_material_color", "add_modifier", "set_modifier_param",
                         "set_shading", "duplicate_object", "rename_object",
-                        "select_objects", "set_parent", "set_visibility", "set_view"}
+                        "select_objects", "set_parent", "set_visibility", "set_view",
+                        "remove_modifier", "set_viewport_shading"}
             check("tools_listed", expected <= tools, f"missing={sorted(expected - tools)}")
 
             created = await session.call_tool(
@@ -252,6 +253,35 @@ async def stage_running() -> None:
             check("set_modifier_param_unknown_key",
                   is_error(unknown_key) and "BAD_REQUEST" in text_of(unknown_key),
                   text_of(unknown_key)[:160])
+
+            muted = await session.call_tool(
+                "set_modifier_param",
+                {"name": "Cube", "modifier": "Subsurf",
+                 "params": {"show_viewport": False, "show_render": False}},
+            )
+            muted_payload = json.loads(text_of(muted)) if not is_error(muted) else {}
+            check("set_modifier_param_toggle",
+                  muted_payload.get("applied") is True
+                  and muted_payload.get("show_viewport") is False
+                  and muted_payload.get("show_render") is False,
+                  text_of(muted)[:200])
+
+            removed = await session.call_tool(
+                "remove_modifier", {"name": "Cube", "modifier": "Boolean"})
+            removed_payload = json.loads(text_of(removed)) if not is_error(removed) else {}
+            check("remove_modifier",
+                  removed_payload.get("applied") is True
+                  and removed_payload.get("type") == "BOOLEAN"
+                  and removed_payload.get("remaining_count") == 1
+                  and removed_payload.get("remaining", [{}])[0].get("name") == "Subsurf",
+                  text_of(removed)[:220])
+
+            missing_remove = await session.call_tool(
+                "remove_modifier", {"name": "Cube", "modifier": "NoSuchModifier"})
+            check("remove_modifier_not_found",
+                  is_error(missing_remove) and "NOT_FOUND" in text_of(missing_remove)
+                  and "Subsurf" in text_of(missing_remove),
+                  text_of(missing_remove)[:200])
 
             missing_mod = await session.call_tool(
                 "set_modifier_param",
@@ -426,6 +456,32 @@ async def stage_running() -> None:
                   view_payload.get("axis") == "FRONT"
                   and view_payload.get("frame_all") is True,
                   text_of(view)[:160])
+
+            free_view = await session.call_tool(
+                "set_view",
+                {"azimuth": -45, "elevation": 18, "distance": 1.7,
+                 "target": "P9_Leaf"},
+            )
+            free_payload = json.loads(text_of(free_view)) if not is_error(free_view) else {}
+            check("set_view_free",
+                  free_payload.get("mode") == "free"
+                  and free_payload.get("target_name") == "P9_Leaf"
+                  and free_payload.get("distance") == 1.7,
+                  text_of(free_view)[:200])
+
+            shading = await session.call_tool(
+                "set_viewport_shading", {"light": "FLAT", "show_cavity": False})
+            shading_payload = json.loads(text_of(shading)) if not is_error(shading) else {}
+            check("set_viewport_shading",
+                  shading_payload.get("after", {}).get("light") == "FLAT"
+                  and "light" in shading_payload.get("changed", []),
+                  text_of(shading)[:200])
+
+            bad_shading = await session.call_tool(
+                "set_viewport_shading", {"light": "TOON"})
+            check("set_viewport_shading_bad_enum",
+                  is_error(bad_shading) and "BAD_REQUEST" in text_of(bad_shading),
+                  text_of(bad_shading)[:160])
 
             relative = await session.call_tool(
                 "set_object_transform",

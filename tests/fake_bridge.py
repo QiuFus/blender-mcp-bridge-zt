@@ -24,7 +24,7 @@ TINY_JPEG = base64.b64decode(
 )
 
 
-FAKE_VERSION = "0.9.2"
+FAKE_VERSION = "0.9.3"
 
 
 def scene_state() -> dict:
@@ -305,6 +305,36 @@ def modifier_result(params: dict) -> dict:
     }}
 
 
+def remove_modifier_result(params: dict) -> dict:
+    if paused():
+        return rejected("remove_modifier")
+    obj = find_object(params.get("name"))
+    if obj is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND",
+                                        "message": f"场景里没有 {params.get('name')}"}}
+    modifier_name = params.get("modifier")
+    mod = next((item for item in obj["modifiers"] if item["name"] == modifier_name), None)
+    if mod is None:
+        existing = [item["name"] for item in obj["modifiers"]]
+        return {"ok": False, "error": {"code": "NOT_FOUND",
+                                        "message": f"没有名为 {modifier_name} 的修改器",
+                                        "modifiers": existing}}
+    mod_type = mod["type"]
+    obj["modifiers"].remove(mod)
+    PAUSE["writes_applied"] += 1
+    PAUSE["last_write"] = {"op": "remove_modifier", "ok": True, "applied": True}
+    remaining = [{"name": item["name"], "type": item["type"],
+                  "show_viewport": bool(item.get("show_viewport", True)),
+                  "show_render": bool(item.get("show_render", True))}
+                 for item in obj["modifiers"]]
+    return {"ok": True, "result": {
+        "object": obj["name"], "modifier": modifier_name, "type": mod_type,
+        "remaining": remaining, "remaining_count": len(remaining),
+        "applied": True, "rolled_back": False, "atomic": True,
+        "scene": {"changed": True, "before": "aaa", "after": "bbb"},
+    }}
+
+
 def modifier_param_result(params: dict) -> dict:
     if paused():
         return rejected("set_modifier_param")
@@ -318,17 +348,25 @@ def modifier_param_result(params: dict) -> dict:
     raw = params.get("params")
     if not isinstance(raw, dict) or not raw:
         return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "params 必须是非空对象"}}
-    allowed = MODIFIER_KEYS[mod["type"]]
+    allowed = tuple(MODIFIER_KEYS[mod["type"]]) + ("show_viewport", "show_render")
     unknown = [key for key in raw if key not in allowed]
     if unknown:
         return {"ok": False, "error": {"code": "BAD_REQUEST",
                                         "message": f"{mod['type']} 不支持这些参数：{unknown}",
                                         "supported": list(allowed)}}
+    for key in ("show_viewport", "show_render"):
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                                "message": f"{key} 必须是布尔值"}}
+            mod[key] = raw[key]
     PAUSE["writes_applied"] += 1
     PAUSE["last_write"] = {"op": "set_modifier_param", "ok": True, "applied": True}
     return {"ok": True, "result": {
         "object": obj["name"], "modifier": mod["name"], "type": mod["type"], "applied": True,
         "rolled_back": False, "atomic": True, "before": {}, "after": raw,
+        "show_viewport": bool(mod.get("show_viewport", True)),
+        "show_render": bool(mod.get("show_render", True)),
         "scene": {"changed": False, "before": "aaa", "after": "aaa"},
     }}
 
@@ -517,13 +555,62 @@ def view_result(params: dict) -> dict:
     preset = str(params.get("preset") or "").lower()
     axes = {"front": "FRONT", "back": "BACK", "left": "LEFT", "right": "RIGHT",
             "top": "TOP", "bottom": "BOTTOM"}
-    if preset not in axes:
+    free_keys = ("azimuth", "elevation", "distance", "target")
+    free_given = [key for key in free_keys if params.get(key) is not None]
+    if preset and free_given:
         return {"ok": False, "error": {"code": "BAD_REQUEST",
-                                        "message": f"preset 不合法：{preset}",
-                                        "received": params.get("preset")}}
+                                        "message": "preset 与自由机位参数互斥"}}
+    if preset:
+        if preset not in axes:
+            return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                            "message": f"preset 不合法：{preset}",
+                                            "received": params.get("preset")}}
+        return {"ok": True, "result": {
+            "mode": "preset", "preset": preset, "axis": axes[preset],
+            "frame_all": bool(params.get("frame_all", True)),
+            "region": {"width": 640, "height": 480},
+        }}
+    missing = [key for key in ("azimuth", "elevation", "distance")
+               if params.get(key) is None]
+    if missing:
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": f"自由机位需要 {missing}"}}
+    target = params.get("target")
+    if isinstance(target, str) and find_object(target) is None:
+        return {"ok": False, "error": {"code": "NOT_FOUND",
+                                        "message": f"target 对象不存在：{target}"}}
     return {"ok": True, "result": {
-        "preset": preset, "axis": axes[preset],
-        "frame_all": bool(params.get("frame_all", True)),
+        "mode": "free", "azimuth": float(params["azimuth"]),
+        "elevation": float(params["elevation"]), "distance": float(params["distance"]),
+        "target": target if isinstance(target, list) else [0.0, 0.0, 0.0],
+        "target_name": target if isinstance(target, str) else None,
+        "view_distance": float(params["distance"]), "frame_all": False,
+        "region": {"width": 640, "height": 480},
+    }}
+
+
+def viewport_shading_result(params: dict) -> dict:
+    keys = ("light", "color_type", "show_cavity", "show_shadows", "show_specular_highlight")
+    given = [key for key in keys if params.get(key) is not None]
+    if not given:
+        return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                        "message": "至少要给一个视口 shading 参数"}}
+    allowed = {"light": ("STUDIO", "MATCAP", "FLAT"),
+               "color_type": ("MATERIAL", "OBJECT", "RANDOM", "VERTEX", "TEXTURE", "SINGLE")}
+    for key in ("light", "color_type"):
+        raw = params.get(key)
+        if raw is not None and str(raw).upper() not in allowed[key]:
+            return {"ok": False, "error": {"code": "BAD_REQUEST",
+                                            "message": f"{key} 不合法：{raw}",
+                                            "received": raw}}
+    before = {key: ("STUDIO" if key == "light" else "MATERIAL" if key == "color_type"
+                    else False) for key in keys}
+    after = dict(before)
+    for key in given:
+        after[key] = str(params[key]).upper() if key in ("light", "color_type") else params[key]
+    return {"ok": True, "result": {
+        "before": before, "after": after, "changed": sorted(given),
+        "applied": True, "rolled_back": False, "atomic": True,
         "region": {"width": 640, "height": 480},
     }}
 
@@ -703,12 +790,16 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 payload = {"id": request_id, **visibility_result(params)}
             elif op == "set_view":
                 payload = {"id": request_id, **view_result(params)}
+            elif op == "set_viewport_shading":
+                payload = {"id": request_id, **viewport_shading_result(params)}
             elif op == "set_material_color":
                 payload = {"id": request_id, **material_result(params)}
             elif op == "add_modifier":
                 payload = {"id": request_id, **modifier_result(params)}
             elif op == "set_modifier_param":
                 payload = {"id": request_id, **modifier_param_result(params)}
+            elif op == "remove_modifier":
+                payload = {"id": request_id, **remove_modifier_result(params)}
             elif op == "set_shading":
                 payload = {"id": request_id, **shading_result(params)}
             elif op == "save_blend":
